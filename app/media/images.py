@@ -20,7 +20,7 @@ def _f(kind, size):
     return ImageFont.truetype(str(font(kind)), size)
 
 def wrap(draw, text, fnt, width) -> list:
-    text = re.sub('(?<![\\w-])([А-Яа-яЁёA-Za-z]{1,2}) ', '\x01\xa0', ' '.join(text.split()))
+    text = re.sub('(?<![\\w-])([А-Яа-яЁёA-Za-z]{1,2}) ', lambda m: m.group(1) + '\xa0', ' '.join(text.split()))
     lines, cur = ([], '')
     for word in text.split(' '):
         trial = f'{cur} {word}'.strip()
