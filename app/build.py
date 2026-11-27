@@ -50,7 +50,7 @@ class Builder:
         self.recent = self.state.recent_topics()
         self.stories = []
         self.story_cursor = 0
-        self.plan = []
+        self.spill = False
         self.wanted = []
 
     def minutes(self) -> float:
@@ -62,12 +62,14 @@ class Builder:
         log(f'бюджет прогона {config.RUN_BUDGET_MIN} мин исчерпан')
         return False
 
-    def day_plan(self, quota: dict) -> list:
+    def day_plan(self, date: dt.date) -> list:
         plans = self.state.farm.setdefault('plans', {})
-        key = msk_today().isoformat()
+        key = date.isoformat()
         if key not in plans:
+            start = dt.date.fromisoformat(self.state.ensure_start())
+            quota = config.quota_for_day(max(1, (date - start).days + 1))
             plans[key] = scheduler.plan_day(quota['post'], quota['reel'], config.WINDOW_MSK, random.Random(f"{key}-{os.getenv('GITHUB_REPOSITORY', '')}"), first='post')
-            log('план дня: ' + ', '.join((f"{s['at'] // 60:02d}:{s['at'] % 60:02d} {s['kind']}" for s in plans[key])))
+            log(f'план на {key}: ' + ', '.join((f"{s['at'] // 60:02d}:{s['at'] % 60:02d} {s['kind']}" for s in plans[key])))
         border = (msk_today() - dt.timedelta(days=7)).isoformat()
         self.state.farm['plans'] = {k: v for k, v in plans.items() if k >= border}
         return self.state.farm['plans'][key]
@@ -75,7 +77,13 @@ class Builder:
     def free_slots(self, kind: str=None) -> list:
         now = msk_now()
         lead = now.hour * 60 + now.minute + config.SCHEDULE_LEAD_MIN
-        return [s for s in self.plan if s['status'] == 'pending' and s['at'] >= lead and (kind is None or s['kind'] == kind)]
+        days = [(msk_today(), lead)] + ([(msk_today() + dt.timedelta(days=1), 0)] if self.spill else [])
+        out = []
+        for date, min_at in days:
+            for s in self.day_plan(date):
+                if s['status'] == 'pending' and s['at'] >= min_at and (kind is None or s['kind'] == kind):
+                    out.append((date, s))
+        return out
 
     def check_previous(self):
         now = msk_now()
@@ -114,10 +122,10 @@ class Builder:
         self.state.mark('topic:' + topic)
         self.recent.add(topic)
         if not free:
-            log(f'на сегодня свободного времени нет, не публикую: {title[:70]}')
+            log(f'свободного времени нет, не публикую: {title[:70]}')
             return False
-        slot = free[0]
-        when = f"{msk_today().isoformat()}T{slot['at'] // 60:02d}:{slot['at'] % 60:02d}:{random.randint(3, 57):02d}"
+        date, slot = free[0]
+        when = f"{date.isoformat()}T{slot['at'] // 60:02d}:{slot['at'] % 60:02d}:{random.randint(3, 57):02d}"
         caption = make_caption(built['caption'], built.get('credit', ''), built.get('hashtags', []))
         if self.zernio:
             post_id = self.zernio.schedule(caption, built['media'], when)
@@ -331,7 +339,7 @@ class Builder:
         elif not a.local:
             log('ZERNIO_API_KEY не задан: пробный прогон, публикации собираются, но никуда не отправляются')
         quota = config.quota_for_day(max(1, day))
-        self.plan = self.day_plan(quota)
+        self.spill = manual
         self.check_previous()
         self.clean_queue()
         free_post, free_reel = (len(self.free_slots('post')), len(self.free_slots('reel')))
