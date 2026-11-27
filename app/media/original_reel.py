@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from .. import antislop, config, prompts, tts
 from ..sources import videos
@@ -5,7 +6,7 @@ from ..util import log
 from . import ff, images
 GAP = 0.18
 
-def _script(llm, facts: str) -> dict:
+def make_script(llm, facts: str) -> dict:
     sc = llm.chat(prompts.VOICE, prompts.ORIGINAL_SCRIPT.format(style=antislop.STYLE_RULES, facts=facts), temperature=0.85, deep=True)
     beats = [b for b in sc.get('beats', []) if isinstance(b, dict) and str(b.get('voice', '')).strip()]
     lines = [str(sc.get('hook', '')).strip()] + [str(b['voice']).strip() for b in beats] + [str(sc.get('question', '')).strip()]
@@ -66,12 +67,15 @@ def _voice_premium(llm, lines, work: Path):
         parts.append({'file': wav, 'start': start, 'len': end - start - GAP, 'text': lines[li], 'words': [{'start': w['start'] - start, 'end': w['end'] - start, 'text': w['text']} for w in grp]})
     return (parts, total, wav)
 
-def _footage(query: str, state, work: Path) -> list:
+def find_footage(state, query: str, limit: int=3) -> list:
     found = videos.youtube(state, queries=[query], max_age_h=24 * 21, limit_per_query=10)
     found = [v for v in found if 8 <= v['duration'] <= 1200]
     found.sort(key=lambda v: (-any((b in v['channel'].lower() for b in config.OFFICIAL_SOURCES)), -v['views']))
+    return found[:limit]
+
+def _footage(query: str, state, work: Path) -> list:
     clips = []
-    for v in found[:4]:
+    for v in find_footage(state, query, 4):
         try:
             path = videos.download(v['url'], work / f'clip{len(clips)}', max_sec=60)
             info = ff.probe(path)
@@ -83,14 +87,42 @@ def _footage(query: str, state, work: Path) -> list:
             break
     return clips
 
-def build(llm, story: dict, facts: str, photos: list, state, work: Path) -> dict:
+def _verified(llm, clips: list, work: Path) -> list:
+    from .foreign_reel import verify_real
+    out = []
+    for k, c in enumerate(clips):
+        try:
+            info = ff.probe(c['path'])
+            if info['duration'] < 4:
+                continue
+            verify_real(llm, c.get('video', {}), Path(c['path']), info['duration'], work / f'chk{k}')
+            out.append({'path': Path(c['path']), 'info': info, 'channel': c.get('channel', ''), 'used': 0.0})
+        except Exception as e:
+            log(f'съёмка отброшена: {str(e)[:160]}')
+    return out
+
+def _photo_variants(stills: list) -> list:
+    if len(stills) != 1:
+        return stills
+    ph = stills[0]
+    w, h = ph.size
+    return [ph, images.detail_crop(ph, w, h, zoom=1.5, cx=0.35, cy=0.5), images.detail_crop(ph, w, h, zoom=1.7, cx=0.65, cy=0.45)]
+
+def build(llm, story: dict, facts: str, photos: list, state, work: Path, script: dict=None, clips: list=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
-    sc = _script(llm, facts)
+    (work / 'chk0').mkdir(parents=True, exist_ok=True)
+    sc = script if script and script.get('lines') else make_script(llm, facts)
     lines = sc['lines']
-    clips = _footage(str(sc.get('search_query') or story.get('topic_key', 'humanoid robot')), state, work)
-    stills = [p for p in (images.load_photo(x) for x in photos) if p is not None]
-    if not clips and len(stills) < 2:
-        raise RuntimeError('для ролика нет ни съёмок, ни хотя бы двух фото')
+    if clips is None:
+        query = str(sc.get('search_query') or story.get('topic_key', 'humanoid robot'))
+        clips = _footage(query, state, work) if os.getenv('YT_COOKIES_FILE') else []
+    else:
+        for k in range(len(clips)):
+            (work / f'chk{k}').mkdir(parents=True, exist_ok=True)
+        clips = _verified(llm, clips, work)
+    stills = _photo_variants([p for p in (images.load_photo(x) for x in photos) if p is not None])
+    if not clips and (not stills):
+        raise RuntimeError('для ролика нет ни съёмок, ни фото')
     try:
         parts, total, voice_src = _voice_premium(llm, lines, work)
         log('озвучка: Gemini TTS')

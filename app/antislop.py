@@ -90,6 +90,15 @@ def scan(text: str, profile: str='long', length_range=None) -> Report:
     rep.score = round(min(100.0, points * 1000 / max(len(text), 500)), 1)
     return rep
 
+def question_last(text: str) -> str:
+    paras = paragraphs(text)
+    if not paras or '?' not in paras[-1]:
+        return text
+    sents = [x for x in re.split('(?<=[.!?…])\\s+', paras[-1]) if x.strip()]
+    if len(sents) > 1 and sents[-1].rstrip().endswith('?'):
+        return '\n\n'.join(paras[:-1] + [' '.join(sents[:-1]).strip(), sents[-1].strip()])
+    return text
+
 def _num(s: str) -> float:
     return float(re.sub('[ \xa0\u202f]', '', s).replace(',', '.'))
 

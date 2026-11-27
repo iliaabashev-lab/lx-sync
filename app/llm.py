@@ -175,11 +175,18 @@ class LLM:
     def chat(self, system: str, user: str, json_mode=True, temperature=0.8, deep=False):
         errors = []
         if self.gkey and (not self.gemini_day_exhausted):
-            try:
-                text = self._gemini([{'text': user}], system, json_mode, temperature, deep)
-                return parse_json(text) if json_mode else text.strip()
-            except (LLMError, json.JSONDecodeError, requests.RequestException) as e:
-                errors.append(f'Gemini: {e}')
+            prompt = user
+            for attempt in range(2):
+                try:
+                    text = self._gemini([{'text': prompt}], system, json_mode, temperature, deep)
+                    return parse_json(text) if json_mode else text.strip()
+                except json.JSONDecodeError as e:
+                    errors.append(f'Gemini: битый JSON ({e})')
+                    prompt = user + '\n\nВерни строго валидный JSON, без пояснений и без обрыва.'
+                    temperature = min(temperature, 0.5)
+                except (LLMError, requests.RequestException) as e:
+                    errors.append(f'Gemini: {e}')
+                    break
         if self.groq_key:
             try:
                 text = self._groq(system, user, json_mode, temperature)

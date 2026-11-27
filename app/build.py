@@ -2,6 +2,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import random
 import shutil
 import sys
 import time
@@ -9,14 +10,15 @@ import traceback
 import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
-from . import antislop, config, prompts
-from .ghqueue import GitHub, asset_name, parse_asset_name
+from . import antislop, config, prompts, scheduler
+from .ghqueue import GitHub, parse_asset_name
 from .llm import LLM
 from .media import ff, foreign_reel, images, original_reel
 from .seal import seal, unseal
 from .sources import news, videos
 from .state import State
-from .util import ROOT, download, hours_since, log, notify, short_hash, slug, utcnow
+from .util import ROOT, download, hours_since, log, msk_now, msk_today, notify, short_hash, slug, utcnow
+from .zernio import Zernio, ZernioError
 BASE_TAGS = ['роботы', 'робототехника']
 
 def make_caption(text: str, credit: str, tags: list) -> str:
@@ -41,11 +43,15 @@ class Builder:
         self.out = ROOT / 'out'
         self.gh = None if args.local else GitHub(os.getenv('GH_REPO') or os.getenv('GITHUB_REPOSITORY'), os.getenv('GITHUB_TOKEN'))
         self.release = self.gh.queue_release(config.QUEUE_TAG) if self.gh else None
+        self.zernio = None
         self.made = {'post': 0, 'reel': 0, 'original': 0}
+        self.scheduled = []
         self.errors = []
         self.recent = self.state.recent_topics()
         self.stories = []
         self.story_cursor = 0
+        self.plan = []
+        self.wanted = []
 
     def minutes(self) -> float:
         return (time.time() - self.t0) / 60
@@ -56,50 +62,82 @@ class Builder:
         log(f'бюджет прогона {config.RUN_BUDGET_MIN} мин исчерпан')
         return False
 
-    def queue_counts(self) -> dict:
-        counts = {'post': 0, 'reel': 0, 'raw': 0}
+    def day_plan(self, quota: dict) -> list:
+        plans = self.state.farm.setdefault('plans', {})
+        key = msk_today().isoformat()
+        if key not in plans:
+            plans[key] = scheduler.plan_day(quota['post'], quota['reel'], config.WINDOW_MSK, random.Random(f"{key}-{os.getenv('GITHUB_REPOSITORY', '')}"), first='post')
+            log('план дня: ' + ', '.join((f"{s['at'] // 60:02d}:{s['at'] % 60:02d} {s['kind']}" for s in plans[key])))
+        border = (msk_today() - dt.timedelta(days=7)).isoformat()
+        self.state.farm['plans'] = {k: v for k, v in plans.items() if k >= border}
+        return self.state.farm['plans'][key]
+
+    def free_slots(self, kind: str=None) -> list:
+        now = msk_now()
+        lead = now.hour * 60 + now.minute + config.SCHEDULE_LEAD_MIN
+        return [s for s in self.plan if s['status'] == 'pending' and s['at'] >= lead and (kind is None or s['kind'] == kind)]
+
+    def check_previous(self):
+        now = msk_now()
+        for date, plan in self.state.farm.get('plans', {}).items():
+            for s in plan:
+                if s['status'] != 'scheduled' or not s.get('post_id') or (not self.zernio):
+                    continue
+                at = dt.datetime.combine(dt.date.fromisoformat(date), dt.time(s['at'] // 60, s['at'] % 60))
+                if at > now.replace(tzinfo=None) - dt.timedelta(minutes=10):
+                    continue
+                try:
+                    st = self.zernio.status(s['post_id'])
+                except ZernioError as e:
+                    log(f"статус {s['post_id']}: {e}")
+                    continue
+                if st['status'] == 'published':
+                    s['status'] = 'done'
+                elif st['status'] in ('failed', 'error', 'partial'):
+                    s['status'] = 'failed'
+                    notify(f"Публикация {date} {s['at'] // 60:02d}:{s['at'] % 60:02d} «{s.get('title', '')[:60]}» не вышла: {st['error'] or st['status']}")
+
+    def clean_queue(self):
         if not self.gh:
-            return counts
+            return
         for a in self.gh.list_assets(self.release):
             p = parse_asset_name(a['name'])
-            if not p:
-                continue
-            kind, built, _ = p
-            if hours_since(built) > config.PACKAGE_TTL_H.get(kind, 48):
+            if p and hours_since(p[1]) > config.PACKAGE_TTL_H.get(p[0], 24):
                 log(f"просрочен, удаляю: {a['name']}")
                 self.gh.delete_asset(a['id'])
-            else:
-                counts[kind] = counts.get(kind, 0) + 1
-        return counts
 
-    def ship(self, kind: str, built: dict, source_keys: list, title: str, score: float):
-        now = utcnow()
-        pid = short_hash(f'{kind}{title}{now.isoformat()}')
-        folder = self.work / f'pkg_{pid}'
-        folder.mkdir(parents=True, exist_ok=True)
-        files = []
-        for i, m in enumerate(built['media'], 1):
-            name = f'{i}{Path(m).suffix}'
-            shutil.copy(m, folder / name)
-            files.append(name)
-        meta = {'id': pid, 'kind': kind, 'format': built['format'], 'files': files, 'caption': make_caption(built['caption'], built.get('credit', ''), built.get('hashtags', [])), 'topic_key': slug(built.get('topic_key') or title, 60), 'source_keys': source_keys, 'title': title[:120], 'score': score, 'built_at': now.isoformat(), 'expires_at': (now + dt.timedelta(hours=config.PACKAGE_TTL_H[kind])).isoformat(), 'extra': built.get('meta', {})}
-        (folder / 'meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), 'utf-8')
-        name = asset_name(kind, now, pid)
-        zpath = self.work / name
-        with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_STORED) as z:
-            for f in folder.iterdir():
-                z.write(f, f.name)
-        zpath.write_bytes(seal(zpath.read_bytes()))
-        if self.gh:
-            self.gh.upload_asset(self.release, zpath, name)
-        else:
-            self.out.mkdir(exist_ok=True)
-            shutil.copy(zpath, self.out / name)
+    def ship(self, kind: str, built: dict, source_keys: list, title: str, score: float) -> bool:
+        free = self.free_slots(kind) or self.free_slots()
         for k in source_keys:
             self.state.mark(k)
-        self.state.mark('topic:' + meta['topic_key'])
-        self.recent.add(meta['topic_key'])
-        log(f'✓ в очереди {name}: {title[:70]}')
+        topic = slug(built.get('topic_key') or title, 60)
+        self.state.mark('topic:' + topic)
+        self.recent.add(topic)
+        if not free:
+            log(f'на сегодня свободного времени нет, не публикую: {title[:70]}')
+            return False
+        slot = free[0]
+        when = f"{msk_today().isoformat()}T{slot['at'] // 60:02d}:{slot['at'] % 60:02d}:{random.randint(3, 57):02d}"
+        caption = make_caption(built['caption'], built.get('credit', ''), built.get('hashtags', []))
+        if self.zernio:
+            post_id = self.zernio.schedule(caption, built['media'], when)
+        elif not self.args.local:
+            post_id = 'dry'
+            log(f"пробный прогон, в Zernio не отправлено ({len(built['media'])} файл.): {caption[:600]!r}")
+        else:
+            folder = self.out / f"{when.replace(':', '-')}_{kind}"
+            folder.mkdir(parents=True, exist_ok=True)
+            for i, m in enumerate(built['media'], 1):
+                shutil.copy(m, folder / f'{i}{Path(m).suffix}')
+            (folder / 'caption.txt').write_text(caption, 'utf-8')
+            post_id = 'local'
+        slot.update({'status': 'scheduled', 'post_id': post_id, 'title': title[:100], 'topic_key': topic, 'real_kind': kind, 'format': built['format']})
+        history = self.state.farm.setdefault('history', [])
+        history.append({'when': when, 'kind': kind, 'format': built['format'], 'title': title[:100], 'topic_key': topic, 'post_id': post_id, 'extra': built.get('meta', {})})
+        del history[:-400]
+        self.scheduled.append(f"{when[11:16]} {('пост' if kind == 'post' else 'Reels')}: {title[:60]}")
+        log(f'✓ запланировано на {when} МСК: {title[:70]}')
+        return True
 
     def plan_stories(self, n: int):
         if n <= 0:
@@ -150,7 +188,7 @@ class Builder:
                     log(f'фото недоступно: {e}')
         return (facts, photos, keys, list(dict.fromkeys(sources)))
 
-    def build_post(self, cluster, s):
+    def build_post(self, cluster, s) -> bool:
         tag = 'p' + short_hash(s['topic_key'])
         facts, photos, keys, sources = self.gather(cluster, tag)
         if len(facts) < 500:
@@ -160,6 +198,7 @@ class Builder:
         slides_rule = 'ровно 2 слайда: title 2–5 слов, text до 150 знаков с одним фактом, figure: одна ключевая цифра из фактов с единицей («$16 000», «1,3 м», «30 кг») или пустая строка' if fmt == 'long' else 'пустой список []'
         draft = self.llm.chat(prompts.VOICE, prompts.WRITE_POST.format(format=fmt, angle=s.get('angle', 'новость'), min_len=rng[0], max_len=rng[1], style=antislop.STYLE_RULES, slides_rule=slides_rule, facts=facts[:9000]), temperature=0.9, deep=True)
         text, rep = antislop.polish(self.llm, str(draft.get('text', '')), fmt, facts, rng, gate=config.SLOP_GATE)
+        text = antislop.question_last(text)
 
         def clean(v, limit):
             v = ' '.join(str(v or '').split()).strip(' .')
@@ -193,7 +232,7 @@ class Builder:
             images.fact_slide(ph, title, body, fig, f'{i}/{n}', f'фото: {dom}' if ph is not None else '', f, detail=not own)
             files.append(f)
         built = {'media': files, 'format': 'carousel' if n > 1 else 'single', 'caption': text, 'credit': 'Источники: ' + ', '.join(sources[:3]), 'hashtags': draft.get('hashtags', []), 'topic_key': s['topic_key'], 'meta': {'format': fmt, 'slop_score': rep.score, 'angle': s.get('angle')}}
-        self.ship('post', built, keys, cluster['items'][0]['title'], cluster['score'])
+        return self.ship('post', built, keys, cluster['items'][0]['title'], cluster['score'])
 
     def build_foreign(self, n):
         if n <= 0:
@@ -203,9 +242,8 @@ class Builder:
         cands = videos.classify(self.llm, cands)
         log(f'роликов после отбора: {len(cands)}')
         yt_blocked = not os.getenv('YT_COOKIES_FILE')
-        wanted = [v for v in cands if v['platform'] == 'youtube'] if yt_blocked else []
-        if self.gh and wanted:
-            self.gh_put_wanted(wanted[:12])
+        if yt_blocked:
+            self.wanted = [v for v in cands if v['platform'] == 'youtube'][:12]
         cands = [v for v in cands if not (yt_blocked and v['platform'] == 'youtube')]
         attempts = 0
         for v in cands:
@@ -218,19 +256,19 @@ class Builder:
                     log(f"тема уже была: {built['topic_key']}")
                     self.state.mark(v['key'])
                     continue
-                self.ship('reel', built, [v['key']], v['title'], v['score'])
-                self.made['reel'] += 1
+                if self.ship('reel', built, [v['key']], v['title'], v['score']):
+                    self.made['reel'] += 1
             except Exception as e:
                 self.state.mark(v['key'])
                 self.errors.append(f"ролик {v['url']}: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
 
-    def gh_put_wanted(self, wanted):
+    def write_wanted(self):
         keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely')
-        data = {'at': utcnow().isoformat(), 'videos': [{k: v.get(k) for k in keep} for v in wanted]}
+        data = {'at': utcnow().isoformat(), 'videos': [{k: v.get(k) for k in keep} for v in self.wanted]}
         Path(self.state.root).mkdir(parents=True, exist_ok=True)
         (Path(self.state.root) / 'c.bin').write_bytes(seal(json.dumps(data, ensure_ascii=False).encode()))
-        log(f'для ПК: {len(wanted)} роликов YouTube в data/c.bin')
+        log(f'для ПК: {len(self.wanted)} роликов YouTube в data/c.bin')
 
     def consume_raw(self, n):
         if not self.gh:
@@ -256,8 +294,8 @@ class Builder:
                 video = json.loads((folder / 'meta.json').read_text('utf-8'))
                 self.state.mark(video['key'])
                 built = foreign_reel.build(self.llm, video, folder / 'work', src=folder / 'video.mp4')
-                self.ship('reel', built, [video['key']], video['title'], video.get('score', 1))
-                self.made['reel'] += 1
+                if self.ship('reel', built, [video['key']], video['title'], video.get('score', 1)):
+                    self.made['reel'] += 1
             except Exception as e:
                 self.errors.append(f"сырьё {a['name']}: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
@@ -265,7 +303,7 @@ class Builder:
                 self.gh.delete_asset(a['id'])
 
     def build_originals(self, n):
-        while self.made['original'] < n and self.budget_ok():
+        while self.made['original'] < n and self.budget_ok() and self.free_slots():
             st = self.next_story()
             if st is None:
                 self.errors.append('для собственных Reels не хватило историй')
@@ -274,41 +312,51 @@ class Builder:
             try:
                 facts, photos, keys, _ = self.gather(cluster, 'o' + short_hash(s['topic_key']))
                 built = original_reel.build(self.llm, s, facts, [p for p, _ in photos], self.state, self.work / f"o_{short_hash(s['topic_key'])}")
-                self.ship('reel', built, keys, cluster['items'][0]['title'], cluster['score'])
-                self.made['original'] += 1
+                if self.ship('reel', built, keys, cluster['items'][0]['title'], cluster['score']):
+                    self.made['original'] += 1
             except Exception as e:
                 self.errors.append(f"свой Reels «{s['topic_key']}»: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
 
     def run(self):
         a = self.args
+        manual = a.posts is not None
         day = self.state.day_number()
-        quota = config.quota_for_day(day)
-        if a.posts is not None:
-            quota = {'post': a.posts, 'reel': a.reels or 0, 'original': a.originals or 0}
-        counts = self.queue_counts()
-        need_post = max(0, quota['post'] - counts['post'])
-        need_reel = max(0, quota['reel'] - counts['reel'])
-        need_orig = min(quota['original'], need_reel)
-        need_foreign = need_reel - need_orig
+        if not manual and (self.state.farm.get('paused') or day < 1):
+            log(f'пауза (день {day}): сборка не нужна')
+            self.state.save()
+            return
+        if not a.local and os.getenv('ZERNIO_API_KEY'):
+            self.zernio = Zernio()
+        elif not a.local:
+            log('ZERNIO_API_KEY не задан: пробный прогон, публикации собираются, но никуда не отправляются')
+        quota = config.quota_for_day(max(1, day))
+        self.plan = self.day_plan(quota)
+        self.check_previous()
+        self.clean_queue()
+        free_post, free_reel = (len(self.free_slots('post')), len(self.free_slots('reel')))
+        if manual:
+            free_post, free_reel = (min(free_post, a.posts), min(free_reel, a.reels or 0))
+        need_orig = min(a.originals or 0, free_reel) if manual else min(quota['original'], free_reel)
+        need_foreign = free_reel - need_orig
         self.consume_raw(10)
         need_foreign = max(0, need_foreign - self.made['reel'])
-        log(f'день {day}, норма {quota}, в очереди {counts} → собрать постов {need_post}, чужих Reels {need_foreign}, своих {need_orig}')
-        if need_post + need_orig + need_foreign:
+        log(f'день {day}, норма {quota}, свободно постов {free_post}, Reels {free_reel} → собрать постов {free_post}, чужих Reels {need_foreign}, своих {need_orig}')
+        if free_post + need_orig + need_foreign:
             ff.ensure_fonts()
         try:
-            self.plan_stories(need_post + need_orig + 2 if need_post + need_orig else 0)
+            self.plan_stories(free_post + need_orig + 2 if free_post + need_orig else 0)
         except Exception as e:
             self.errors.append(f'отбор историй: {str(e)[:200]}')
             log(traceback.format_exc()[-1500:])
-        while self.made['post'] < need_post and self.budget_ok():
+        while self.made['post'] < free_post and self.budget_ok():
             st = self.next_story()
             if st is None:
-                self.errors.append(f"постов собрано {self.made['post']} из {need_post}: кончились истории")
+                self.errors.append(f"постов собрано {self.made['post']} из {free_post}: кончились истории")
                 break
             try:
-                self.build_post(*st)
-                self.made['post'] += 1
+                if self.build_post(*st):
+                    self.made['post'] += 1
             except Exception as e:
                 self.errors.append(f"пост «{st[1]['topic_key']}»: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
@@ -318,16 +366,16 @@ class Builder:
             self.errors.append(f'поиск роликов: {str(e)[:200]}')
             log(traceback.format_exc()[-1500:])
         self.build_originals(need_orig)
-        shortfall = need_foreign - self.made['reel']
-        if shortfall > 0 and day >= 15:
-            self.build_originals(need_orig + shortfall)
-        summary = {'date': utcnow().isoformat()[:16], 'day': day, 'quota': quota, 'queue_before': counts, 'made': self.made, 'errors': self.errors[:12], 'minutes': round(self.minutes(), 1), 'llm_calls': self.llm.calls}
+        if self.gh and (self.wanted or not manual):
+            self.write_wanted()
+        summary = {'date': utcnow().isoformat()[:16], 'day': day, 'quota': quota, 'made': self.made, 'scheduled': self.scheduled, 'errors': self.errors[:12], 'minutes': round(self.minutes(), 1), 'llm_calls': self.llm.calls}
         self.state.log_run(summary)
         self.state.save()
         log(json.dumps(summary, ensure_ascii=False))
-        short = self.made['post'] < need_post or self.made['reel'] + self.made['original'] < need_foreign + need_orig
-        if short and day >= 1:
-            notify(f"Ферма роботов, день {day}: собрано постов {self.made['post']}/{need_post}, Reels {self.made['reel'] + self.made['original']}/{need_foreign + need_orig}.\n" + '\n'.join(self.errors[:6]))
+        if self.scheduled:
+            notify(f'Ферма роботов, день {day}: запланировано\n' + '\n'.join(self.scheduled) + ('\nОшибки:\n' + '\n'.join(self.errors[:4]) if self.errors else ''))
+        elif self.errors and day >= 1:
+            notify(f'Ферма роботов, день {day}: ничего не запланировано.\n' + '\n'.join(self.errors[:6]))
 
 def main():
     p = argparse.ArgumentParser()
@@ -338,8 +386,11 @@ def main():
     args = p.parse_args()
     try:
         Builder(args).run()
+    except ZernioError as e:
+        notify(f'Ферма роботов: Zernio не принял публикацию: {e}')
+        raise
     except Exception as e:
-        notify(f'Ферма роботов: ночной прогон упал: {e}')
+        notify(f'Ферма роботов: прогон упал: {e}')
         raise
 if __name__ == '__main__':
     sys.exit(main())

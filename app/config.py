@@ -1,7 +1,9 @@
 import os
 import re
 MSK_OFFSET_H = 3
-PHASES = [(1, 14, 1, 1, 0), (15, 21, 3, 3, 1), (22, None, 5, 5, 2)]
+PHASES = [(1, 14, 1, 1, 0), (15, 21, 2, 2, 1), (22, None, 3, 3, 1)]
+WINDOW_MSK = (12 * 60, 23 * 60 + 30)
+SCHEDULE_LEAD_MIN = 15
 
 def quota_for_day(day: int) -> dict:
     day = max(1, int(day))
@@ -14,7 +16,8 @@ VIDEO_MEGA_MAX_AGE_H = 168
 VIDEO_MEGA_MIN_VIEWS = 500000
 NEWS_MAX_AGE_H = 72
 NEWS_HARD_MAX_AGE_H = 168
-PACKAGE_TTL_H = {'post': 40, 'reel': 60, 'raw': 72}
+PACKAGE_TTL_H = {'post': 22, 'reel': 30, 'raw': 20}
+PENDING_TTL_H = 30
 REEL_MIN_SEC = 6
 REEL_MAX_SEC = 90
 ORIGINAL_REEL_TARGET_SEC = (22, 40)
