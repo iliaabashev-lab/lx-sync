@@ -1,16 +1,21 @@
 import os
 import re
 MSK_OFFSET_H = 3
-PHASES = [(1, 14, 1, 1, 0), (15, 21, 2, 2, 1), (22, None, 3, 3, 1)]
+PHASES = [(1, 14, 1, 1, 0), (15, 28, 2, 2, 1), (29, 42, 3, 3, 1)]
+DEFAULT_LEVEL = 3
 WINDOW_MSK = (12 * 60, 23 * 60 + 30)
 SCHEDULE_LEAD_MIN = 15
 
-def quota_for_day(day: int) -> dict:
-    day = max(1, int(day))
-    for first, last, posts, reels, original in PHASES:
+def quota_for_day(day: int, level: int=DEFAULT_LEVEL) -> dict:
+    day, level = (max(1, int(day)), max(1, min(5, int(level))))
+    posts = reels = level
+    original = 1 if level < 4 else 2
+    for first, last, p, r, o in PHASES:
         if day >= first and (last is None or day <= last):
-            return {'post': posts, 'reel': reels, 'original': original}
-    return {'post': 0, 'reel': 0, 'original': 0}
+            posts, reels, original = (p, r, o)
+            break
+    posts, reels = (min(posts, level), min(reels, level))
+    return {'post': posts, 'reel': reels, 'original': min(original, reels)}
 VIDEO_MAX_AGE_H = 72
 VIDEO_MEGA_MAX_AGE_H = 168
 VIDEO_MEGA_MIN_VIEWS = 500000

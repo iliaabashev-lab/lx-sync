@@ -65,6 +65,19 @@ class Zernio:
             raise ZernioError('Zernio не вернул id поста')
         return post['_id']
 
+    def analytics(self, from_date: str, limit: int=100, pages: int=3) -> list:
+        out = []
+        for page in range(1, pages + 1):
+            data = self._req('GET', '/analytics', params={'accountId': self.account_id(), 'fromDate': from_date, 'source': 'late', 'limit': limit, 'page': page})
+            items = data.get('posts', []) or []
+            out += items
+            if len(items) < limit:
+                break
+        return out
+
+    def delete(self, post_id: str):
+        self._req('DELETE', f'/posts/{post_id}')
+
     def status(self, post_id: str) -> dict:
         post = self._req('GET', f'/posts/{post_id}').get('post', {})
         err = post.get('error') or post.get('errorMessage') or ''

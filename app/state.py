@@ -3,6 +3,21 @@ from pathlib import Path
 from .seal import seal_json, unseal_json
 from .util import msk_today
 SEEN_KEEP_DAYS = 45
+FAKE_IDS = (None, '', 'dry', 'local')
+
+def has_real_posts(plan: list) -> bool:
+    return any((s.get('status') == 'scheduled' and s.get('post_id') not in FAKE_IDS for s in plan))
+
+def apply_control(farm: dict, control: dict) -> dict:
+    control = control or {}
+    start = control.get('start_date')
+    if start and start != farm.get('start_date'):
+        farm['start_date'] = start
+        farm['plans'] = {k: v for k, v in (farm.get('plans') or {}).items() if has_real_posts(v)}
+    for key in ('paused', 'level'):
+        if key in control:
+            farm[key] = control[key]
+    return farm
 
 def _load(path: Path, default):
     return unseal_json(path.read_bytes()) if path.exists() and path.stat().st_size > 16 else default
@@ -12,7 +27,7 @@ class State:
     def __init__(self, root: Path):
         self.root = Path(root)
         a = _load(self.root / 'a.bin', {})
-        self.farm = a.get('farm', {}) or {}
+        self.farm = apply_control(a.get('farm', {}) or {}, _load(self.root / 'k.bin', {}) or {})
         self.seen = a.get('seen', {}) or {}
         self.published = _load(self.root / 'b.bin', {'items': []}) or {'items': []}
 

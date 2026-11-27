@@ -30,17 +30,37 @@ def _at_mass(segs: list, u: float) -> float:
         left -= mass
     return segs[-1][1] - 1
 
-def plan_day(n_post: int, n_reel: int, window: tuple, rng: random.Random, first: str=None) -> list:
+def gap_for(n: int) -> int:
+    return max(60, 600 // max(1, n))
+
+def _not_round(at: int, rng: random.Random, window: tuple) -> int:
+    if at % 5 == 0:
+        at += rng.choice([-2, -1, 1, 2])
+    return min(max(at, window[0] + 1), window[1] - 2)
+
+def plan_day(n_post: int, n_reel: int, window: tuple, rng: random.Random, first: str=None, min_gap: int=None) -> list:
     kinds = interleave(n_post, n_reel, rng, first)
     if not kinds:
         return []
     segs = _segments(window)
     n = len(kinds)
-    slots = []
-    for i, kind in enumerate(kinds):
-        at = int(_at_mass(segs, (i + rng.uniform(0.2, 0.8)) / n))
-        if at % 5 == 0:
-            at += rng.choice([-2, -1, 1, 2])
-        at = min(max(at, window[0] + 1), window[1] - 2)
-        slots.append({'at': at, 'kind': kind, 'status': 'pending'})
-    return slots
+    gap = gap_for(n) if min_gap is None else min_gap
+    times = []
+    for _ in range(80):
+        times = sorted((_not_round(int(_at_mass(segs, (i + rng.uniform(0.2, 0.8)) / n)), rng, window) for i in range(n)))
+        if all((b - a >= gap for a, b in zip(times, times[1:]))):
+            break
+    else:
+        step = (window[1] - window[0]) / n
+        j = max(0.0, (step - gap - 6) / 2)
+        times = [_not_round(int(window[0] + step * (i + 0.5) + rng.uniform(-j, j)), rng, window) for i in range(n)]
+    return [{'at': t, 'kind': k, 'status': 'pending'} for t, k in zip(times, kinds)]
+LIVE = ('pending', 'scheduled', 'done')
+
+def over_quota(plan: list, n_post: int, n_reel: int, now_at: int=-1) -> list:
+    out = []
+    for kind, limit in (('post', n_post), ('reel', n_reel)):
+        mine = [s for s in plan if s.get('real_kind', s['kind']) == kind and s['status'] in LIVE]
+        movable = sorted((s for s in mine if s['status'] != 'done' and s['at'] > now_at), key=lambda s: s['at'], reverse=True)
+        out += movable[:max(0, len(mine) - max(0, limit))]
+    return out

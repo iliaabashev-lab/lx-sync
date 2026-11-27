@@ -10,7 +10,7 @@ import traceback
 import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
-from . import antislop, config, prompts, scheduler
+from . import antislop, config, perf, prompts, scheduler
 from .ghqueue import GitHub, parse_asset_name
 from .llm import LLM
 from .media import ff, foreign_reel, images, original_reel
@@ -62,12 +62,18 @@ class Builder:
         log(f'бюджет прогона {config.RUN_BUDGET_MIN} мин исчерпан')
         return False
 
+    def level(self) -> int:
+        return int(self.state.farm.get('level') or config.DEFAULT_LEVEL)
+
+    def quota_on(self, date: dt.date) -> dict:
+        start = dt.date.fromisoformat(self.state.ensure_start())
+        return config.quota_for_day(max(1, (date - start).days + 1), self.level())
+
     def day_plan(self, date: dt.date) -> list:
         plans = self.state.farm.setdefault('plans', {})
         key = date.isoformat()
         if key not in plans:
-            start = dt.date.fromisoformat(self.state.ensure_start())
-            quota = config.quota_for_day(max(1, (date - start).days + 1))
+            quota = self.quota_on(date)
             plans[key] = scheduler.plan_day(quota['post'], quota['reel'], config.WINDOW_MSK, random.Random(f"{key}-{os.getenv('GITHUB_REPOSITORY', '')}"), first='post')
             log(f'план на {key}: ' + ', '.join((f"{s['at'] // 60:02d}:{s['at'] % 60:02d} {s['kind']}" for s in plans[key])))
         border = (msk_today() - dt.timedelta(days=7)).isoformat()
@@ -89,7 +95,7 @@ class Builder:
         now = msk_now()
         for date, plan in self.state.farm.get('plans', {}).items():
             for s in plan:
-                if s['status'] != 'scheduled' or not s.get('post_id') or (not self.zernio):
+                if s['status'] != 'scheduled' or s.get('post_id') in (None, '', 'dry', 'local') or (not self.zernio):
                     continue
                 at = dt.datetime.combine(dt.date.fromisoformat(date), dt.time(s['at'] // 60, s['at'] % 60))
                 if at > now.replace(tzinfo=None) - dt.timedelta(minutes=10):
@@ -104,6 +110,66 @@ class Builder:
                 elif st['status'] in ('failed', 'error', 'partial'):
                     s['status'] = 'failed'
                     notify(f"Публикация {date} {s['at'] // 60:02d}:{s['at'] % 60:02d} «{s.get('title', '')[:60]}» не вышла: {st['error'] or st['status']}")
+
+    def enforce_quota(self, paused: bool):
+        now, today = (msk_now(), msk_today())
+        start = dt.date.fromisoformat(self.state.ensure_start())
+        removed, gone = (set(), [])
+        for key, plan in self.state.farm.get('plans', {}).items():
+            date = dt.date.fromisoformat(key)
+            if date < today:
+                continue
+            q = {'post': 0, 'reel': 0} if paused or date < start else self.quota_on(date)
+            now_at = now.hour * 60 + now.minute + 3 if date == today else -1
+            for s in scheduler.over_quota(plan, q['post'], q['reel'], now_at):
+                pid = s.get('post_id')
+                if s['status'] == 'scheduled' and pid not in (None, '', 'dry', 'local'):
+                    if not self.zernio:
+                        log(f"без ключа Zernio не снять публикацию {key} {s['at']}")
+                        continue
+                    try:
+                        self.zernio.delete(pid)
+                    except ZernioError as e:
+                        log(f'не удалось снять {pid}: {e}')
+                        continue
+                    removed.add(pid)
+                    gone.append(f"{key[8:]}.{key[5:7]} {s['at'] // 60:02d}:{s['at'] % 60:02d} {s.get('title', '')[:60]}")
+                plan.remove(s)
+        if removed:
+            hist = self.state.farm.get('history', [])
+            self.state.farm['history'] = [h for h in hist if h.get('post_id') not in removed]
+        if gone:
+            log(f'снято из Zernio: {len(gone)}')
+            notify(f"Ферма роботов: сняты с публикации ({('пауза' if paused else 'сверх нормы')}):\n" + '\n'.join(gone))
+
+    def zernio_ready(self) -> bool:
+        try:
+            self.zernio.account_id()
+            log('Zernio: Instagram подключён')
+            return True
+        except ZernioError as e:
+            notify(f'Ферма роботов: {e}')
+            return False
+
+    def sync_analytics(self):
+        today = msk_today()
+        if not self.zernio or self.state.farm.get('analytics_on') == today.isoformat():
+            return
+        self.state.farm['analytics_on'] = today.isoformat()
+        try:
+            posts = self.zernio.analytics((today - dt.timedelta(days=21)).isoformat())
+        except ZernioError as e:
+            log(f'статистика Zernio недоступна: {str(e)[:200]}')
+            return
+        n = perf.attach_stats(self.state.farm.get('history', []), posts)
+        log(f'статистика: в Zernio {len(posts)} публикаций, сопоставлено с нашими {n}')
+
+    def weekly_report(self, day: int):
+        today = msk_today()
+        if today.weekday() != 0 or day < 8 or self.state.farm.get('report_on') == today.isoformat():
+            return
+        self.state.farm['report_on'] = today.isoformat()
+        notify(perf.weekly_report(self.state.farm.get('history', []), self.state.farm.get('plans', {}), today, day, self.level()))
 
     def clean_queue(self):
         if not self.gh:
@@ -156,7 +222,7 @@ class Builder:
             return
         listing = '\n'.join((f"{i}. [{len({x['source'] for x in c['items']})} ист., {c['age_h']:.0f} ч] " + ' | '.join((x['title'] for x in c['items'][:2])) + f" :: {c['items'][0]['summary'][:140]}" for i, c in enumerate(clusters, 1)))
         try:
-            res = self.llm.chat(prompts.VOICE, prompts.PICK_STORIES.format(n=n, recent=', '.join(sorted(self.recent)) or 'ничего', items=listing), temperature=0.4)
+            res = self.llm.chat(prompts.VOICE, prompts.PICK_STORIES.format(n=n, recent=', '.join(sorted(self.recent)) or 'ничего', items=listing, stats=perf.digest(self.state.farm.get('history', []), msk_today())), temperature=0.4)
             picked = res.get('stories', [])
         except Exception as e:
             log(f'отбор историй без LLM: {str(e)[:150]}')
@@ -356,16 +422,29 @@ class Builder:
     def run(self):
         a = self.args
         manual = a.posts is not None
+        sync_only = manual and (not (a.posts or a.reels or a.originals))
         day = self.state.day_number()
-        if not manual and (self.state.farm.get('paused') or day < 1):
-            log(f'пауза (день {day}): сборка не нужна')
-            self.state.save()
-            return
+        paused = bool(self.state.farm.get('paused'))
         if not a.local and os.getenv('ZERNIO_API_KEY'):
             self.zernio = Zernio()
         elif not a.local:
             log('ZERNIO_API_KEY не задан: пробный прогон, публикации собираются, но никуда не отправляются')
-        quota = config.quota_for_day(max(1, day))
+        if not manual or sync_only:
+            self.enforce_quota(paused)
+        self.check_previous()
+        if sync_only or (not manual and (paused or day < 1)):
+            if sync_only and self.zernio:
+                self.zernio_ready()
+            log(f"{('пауза' if paused else 'до старта' if day < 1 else 'сверка нормы')} (день {day}): сборка не нужна")
+            self.state.save()
+            return
+        if self.zernio and (not self.zernio_ready()):
+            self.state.save()
+            return
+        if not manual:
+            self.sync_analytics()
+            self.weekly_report(day)
+        quota = self.quota_on(msk_today())
         self.spill = manual
         self.check_previous()
         self.clean_queue()
@@ -407,8 +486,9 @@ class Builder:
         self.state.log_run(summary)
         self.state.save()
         log(json.dumps(summary, ensure_ascii=False))
+        dry = '' if self.zernio or a.local else ' (пробный прогон: ключа Zernio нет, в Instagram ничего не ушло)'
         if self.scheduled:
-            notify(f'Ферма роботов, день {day}: запланировано\n' + '\n'.join(self.scheduled) + ('\nОшибки:\n' + '\n'.join(self.errors[:4]) if self.errors else ''))
+            notify(f'Ферма роботов, день {day}: запланировано{dry}\n' + '\n'.join(self.scheduled) + ('\nОшибки:\n' + '\n'.join(self.errors[:4]) if self.errors else ''))
         elif self.errors and day >= 1:
             notify(f'Ферма роботов, день {day}: ничего не запланировано.\n' + '\n'.join(self.errors[:6]))
 
