@@ -82,7 +82,7 @@ def rank(videos: list) -> list:
         if not config.REEL_MIN_SEC <= v['duration'] <= config.REEL_MAX_SEC:
             continue
         age = max(1.0, hours_since(parse_iso(v['published'])))
-        mega = v['views'] >= config.VIDEO_MEGA_MIN_VIEWS
+        mega = v['views'] >= config.VIDEO_MEGA_MIN_VIEWS or v.get('trend')
         if age > config.VIDEO_MAX_AGE_H and (not (mega and age <= config.VIDEO_MEGA_MAX_AGE_H)):
             continue
         velocity = v['views'] / age

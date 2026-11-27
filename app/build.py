@@ -15,7 +15,7 @@ from .ghqueue import GitHub, parse_asset_name
 from .llm import LLM
 from .media import ff, foreign_reel, images, original_reel
 from .seal import seal, unseal
-from .sources import news, videos
+from .sources import insta_trends, news, videos
 from .state import State
 from .util import ROOT, download, hours_since, log, msk_now, msk_today, notify, short_hash, slug, utcnow
 from .zernio import Zernio, ZernioError
@@ -246,7 +246,23 @@ class Builder:
         if n <= 0:
             return
         n += self.made['reel']
-        cands = videos.rank(videos.youtube(self.state) + videos.reddit(self.state))[:30]
+        trend_videos = []
+        trends = insta_trends.trending(self.state)
+        queries = self.trend_queries(trends) if trends else []
+        if queries:
+            trend_videos = videos.youtube(self.state, queries=queries[:4], max_age_h=config.VIDEO_MEGA_MAX_AGE_H, limit_per_query=8)
+            for v in trend_videos:
+                v['trend'] = True
+        pool = {}
+        for v in videos.youtube(self.state) + videos.reddit(self.state) + trend_videos:
+            if v['key'] in pool and pool[v['key']].get('trend'):
+                continue
+            pool[v['key']] = v
+        cands = videos.rank(list(pool.values()))
+        for v in cands:
+            if v.get('trend'):
+                v['score'] = round(v['score'] * 1.6, 3)
+        cands = sorted(cands, key=lambda v: -v['score'])[:30]
         cands = videos.classify(self.llm, cands)
         log(f'роликов после отбора: {len(cands)}')
         yt_blocked = not os.getenv('YT_COOKIES_FILE')
@@ -270,6 +286,17 @@ class Builder:
                 self.state.mark(v['key'])
                 self.errors.append(f"ролик {v['url']}: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
+
+    def trend_queries(self, trends: list) -> list:
+        items = '\n'.join((f"{i}. @{t['owner']} | {t['plays']} просмотров за {t['age_h']:.0f} ч | {t['caption'][:300]}" for i, t in enumerate(trends, 1)))
+        try:
+            res = self.llm.chat(prompts.VOICE, prompts.TREND_QUERIES.format(items=items), temperature=0.2)
+        except Exception as e:
+            log(f'запросы по трендам Instagram не составлены: {str(e)[:150]}')
+            return []
+        queries = list(dict.fromkeys((str(q).strip() for q in res.get('queries', []) if str(q).strip())))
+        log(f'первоисточники трендов Instagram ищу по запросам: {queries}')
+        return queries
 
     def write_wanted(self):
         keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely')
