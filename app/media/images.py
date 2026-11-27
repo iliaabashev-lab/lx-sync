@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from .ff import ACCENT, BG, INK, MUTED, font
@@ -19,8 +20,9 @@ def _f(kind, size):
     return ImageFont.truetype(str(font(kind)), size)
 
 def wrap(draw, text, fnt, width) -> list:
+    text = re.sub('(?<![\\w-])([А-Яа-яЁёA-Za-z]{1,2}) ', '\x01\xa0', ' '.join(text.split()))
     lines, cur = ([], '')
-    for word in text.split():
+    for word in text.split(' '):
         trial = f'{cur} {word}'.strip()
         if cur and draw.textlength(trial, font=fnt) > width:
             lines.append(cur)
@@ -82,29 +84,44 @@ def cover_slide(photo, title, kicker, credit, counter, out: Path):
         d.text((CW - PAD - d.textlength(counter, font=small), CH - PAD - 24), counter, font=small, fill=MUTED)
     canvas.save(out, 'JPEG', quality=92, optimize=True)
 
-def fact_slide(photo, title, text, figure, counter, credit, out: Path):
+def detail_crop(photo, w, h, zoom=1.6, cx=0.62, cy=0.55):
+    W, H = photo.size
+    cw, ch = (W / zoom, H / zoom)
+    left = min(max(0, W * cx - cw / 2), W - cw)
+    top = min(max(0, H * cy - ch / 2), H - ch)
+    return cover_crop(photo.crop((int(left), int(top), int(left + cw), int(top + ch))), w, h)
+
+def fact_slide(photo, title, text, figure, counter, credit, out: Path, detail=False):
     canvas = Image.new('RGB', (CW, CH), BG)
-    top_h = 560
-    if photo is not None:
-        canvas.paste(cover_crop(photo, CW, top_h), (0, 0))
-        canvas.paste(Image.new('RGB', (CW, 6), ACCENT), (0, top_h))
     d = ImageDraw.Draw(canvas, 'RGBA')
-    y = top_h + 64 if photo is not None else PAD + 40
+    tf, tl = fit_text(d, title.upper(), 'display', CW - 2 * PAD, 2, 64, 44)
+    bf = _f('regular', 44)
+    body = wrap(d, text, bf, CW - 2 * PAD)[:5]
+    ff_ = fl = None
     if figure:
-        ff_, fl = fit_text(d, figure, 'mono', CW - 2 * PAD, 1, 120, 60)
+        ff_, fl = fit_text(d, figure.upper(), 'display', CW - 2 * PAD, 1, 150, 80)
+    block = (int(ff_.size * 1.08) if fl else 0) + int(tf.size * 1.0) * len(tl) + 26 + int(bf.size * 1.45) * len(body)
+    bottom_limit = CH - PAD - 70
+    if photo is not None:
+        top_h = max(420, bottom_limit - block - 70)
+        img = detail_crop(photo, CW, top_h) if detail else cover_crop(photo, CW, top_h)
+        canvas.paste(img, (0, 0))
+        canvas.paste(Image.new('RGB', (CW, 6), ACCENT), (0, top_h))
+        y = top_h + 56
+    else:
+        for x in range(0, CW, 90):
+            d.line([(x, 0), (x, CH)], fill=(*INK, 14))
+        y = max(PAD + 40, (bottom_limit - block) // 2)
+    if fl:
         d.text((PAD, y), fl[0], font=ff_, fill=ACCENT)
-        y += int(ff_.size * 1.15)
-    tf, tl = fit_text(d, title.upper(), 'display', CW - 2 * PAD, 2, 60, 42)
+        y += int(ff_.size * 1.08)
     for ln in tl:
         d.text((PAD, y), ln, font=tf, fill=INK)
         y += int(tf.size * 1.0)
-    y += 22
-    bf = _f('regular', 40)
-    for ln in wrap(d, text, bf, CW - 2 * PAD):
-        if y > CH - PAD - 90:
-            break
+    y += 26
+    for ln in body:
         d.text((PAD, y), ln, font=bf, fill=INK)
-        y += int(bf.size * 1.4)
+        y += int(bf.size * 1.45)
     _hairline(d, CH - PAD - 40)
     small = _f('mono', 26)
     d.text((PAD, CH - PAD - 24), credit, font=small, fill=MUTED)

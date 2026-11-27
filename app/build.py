@@ -168,6 +168,9 @@ class Builder:
             return v
         cover = clean(draft.get('cover_title'), 48) or ' '.join(text.split('\n')[0].split()[:6]).strip(' .,:')
         kicker = clean(draft.get('kicker'), 16) or ('РАЗБОР' if fmt == 'long' else 'НОВОСТЬ')
+        low = text.lower()
+        if 'сша' in kicker.lower() and (not ('сша' in low or 'америк' in low)):
+            kicker = 'РАЗБОР' if fmt == 'long' else 'НОВОСТЬ'
         slides = []
         for sl in (draft.get('slides') or [])[:2] if fmt == 'long' else []:
             if not isinstance(sl, dict):
@@ -184,9 +187,10 @@ class Builder:
         images.cover_slide(cover_photo, cover, kicker, f'фото: {dom0}' if dom0 else '', f'1/{n}' if n > 1 else '', f)
         files.append(f)
         for i, (title, body, fig) in enumerate(slides, 2):
-            ph, dom = loaded[(i - 1) % len(loaded)] if len(loaded) > 1 else (None, dom0)
+            own = len(loaded) > i - 1
+            ph, dom = loaded[i - 1] if own else (cover_photo, dom0)
             f = self.work / f'{tag}_{i}.jpg'
-            images.fact_slide(ph, title, body, fig, f'{i}/{n}', f'фото: {dom}' if ph is not None else '', f)
+            images.fact_slide(ph, title, body, fig, f'{i}/{n}', f'фото: {dom}' if ph is not None else '', f, detail=not own)
             files.append(f)
         built = {'media': files, 'format': 'carousel' if n > 1 else 'single', 'caption': text, 'credit': 'Источники: ' + ', '.join(sources[:3]), 'hashtags': draft.get('hashtags', []), 'topic_key': s['topic_key'], 'meta': {'format': fmt, 'slop_score': rep.score, 'angle': s.get('angle')}}
         self.ship('post', built, keys, cluster['items'][0]['title'], cluster['score'])
