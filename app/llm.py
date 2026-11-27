@@ -39,6 +39,9 @@ def _pick_flash(names):
             best, best_key = (n, key)
     return best
 
+class _ModelDown(Exception):
+    pass
+
 class LLM:
 
     def __init__(self):
@@ -46,41 +49,65 @@ class LLM:
         self.groq_key = os.getenv('GROQ_API_KEY')
         if not self.gkey and (not self.groq_key):
             raise LLMError('не задан секрет GEMINI_API_KEY')
-        self._gmodel = None
+        self._models = None
+        self._dead = set()
+        self._no_thinking = set()
         self._groq_model = None
         self._last_call = 0.0
         self.gemini_day_exhausted = False
         self.calls = 0
-        self._thinking_ok = True
         self.thinking = 'low'
 
-    def gemini_model(self) -> str:
-        if self._gmodel:
-            return self._gmodel
+    def models(self) -> list:
+        if self._models is not None:
+            return self._models
         r = requests.get(f'{GEMINI}/models', params={'pageSize': 1000}, headers={'x-goog-api-key': self.gkey}, timeout=30)
         if r.status_code != 200:
             raise LLMError(f'Gemini список моделей: {r.status_code} {r.text[:200]}')
         names = [m['name'].split('/')[-1] for m in r.json().get('models', []) if 'generateContent' in m.get('supportedGenerationMethods', [])]
-        if config.GEMINI_MODEL in names:
-            self._gmodel = config.GEMINI_MODEL
-            log(f'Gemini: модель {self._gmodel}')
-        else:
-            self._gmodel = _pick_flash(names)
-            if not self._gmodel:
-                raise LLMError('в аккаунте Gemini нет ни одной flash-модели')
-            log(f'Gemini: {config.GEMINI_MODEL} недоступна, беру {self._gmodel}')
-        return self._gmodel
+
+        def rank(n):
+            m = re.fullmatch('gemini-(\\d+(?:\\.\\d+)?)-flash(-lite)?(-[a-z0-9-]+)?', n)
+            if not m or re.search('tts|image|live|audio|embed|thinking', m.group(3) or ''):
+                return None
+            return (0 if m.group(2) else 1, float(m.group(1)), 0 if m.group(3) else 1)
+        ranked = sorted((n for n in names if rank(n)), key=rank, reverse=True)
+        first = [config.GEMINI_MODEL] if config.GEMINI_MODEL in names else []
+        self._models = first + [n for n in ranked if n not in first]
+        if not self._models:
+            raise LLMError('в аккаунте Gemini нет ни одной flash-модели')
+        log('Gemini: очередь моделей ' + ', '.join(self._models[:6]))
+        return self._models
+
+    def gemini_model(self) -> str:
+        live = [m for m in self.models() if m not in self._dead]
+        if not live:
+            self.gemini_day_exhausted = True
+            raise LLMError('Gemini: у всех моделей кончился дневной лимит')
+        return live[0]
 
     def _gemini(self, parts, system=None, json_mode=True, temperature=0.8, deep=False):
-        model = self.gemini_model()
+        last = 'нет ответа'
+        for _ in range(6):
+            model = self.gemini_model()
+            try:
+                return self._gemini_one(model, parts, system, json_mode, temperature, deep)
+            except _ModelDown as e:
+                self._dead.add(model)
+                last = str(e)
+                log(f'Gemini {model}: {e}, переключаюсь на следующую модель')
+        raise LLMError(f'Gemini: {last}')
+
+    def _gemini_one(self, model, parts, system, json_mode, temperature, deep):
         body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {'temperature': temperature}}
         if system:
             body['systemInstruction'] = {'parts': [{'text': system}]}
         if json_mode:
             body['generationConfig']['responseMimeType'] = 'application/json'
-        if self._thinking_ok and re.match('gemini-[3-9]', model):
+        if model not in self._no_thinking and re.match('gemini-[3-9]', model):
             body['generationConfig']['thinkingConfig'] = {'thinkingLevel': 'high' if deep else self.thinking}
-        for attempt in range(4):
+        overloaded = 0
+        for attempt in range(5):
             wait = config.GEMINI_MIN_INTERVAL_S - (time.time() - self._last_call)
             if wait > 0:
                 time.sleep(wait)
@@ -93,7 +120,7 @@ class LLM:
                 continue
             self.calls += 1
             if r.status_code == 400 and 'thinking' in r.text.lower() and ('thinkingConfig' in body['generationConfig']):
-                self._thinking_ok = False
+                self._no_thinking.add(model)
                 del body['generationConfig']['thinkingConfig']
                 continue
             if r.status_code == 200:
@@ -104,19 +131,23 @@ class LLM:
                     raise LLMError(f"Gemini пустой ответ ({cand.get('finishReason')})")
                 return text
             if r.status_code == 429:
-                if 'PerDay' in r.text or 'per day' in r.text.lower():
-                    self.gemini_day_exhausted = True
-                    raise LLMError('Gemini: дневной лимит исчерпан')
-                log(f'Gemini {model}: 429, жду')
+                if 'PerDay' in r.text or 'per day' in r.text.lower() or 'limit: 0' in r.text:
+                    raise _ModelDown('дневной лимит')
                 m = re.search('"retryDelay":\\s*"(\\d+)', r.text)
+                log(f'Gemini {model}: 429 (минутный лимит), жду')
                 time.sleep(min(int(m.group(1)) + 1 if m else 20 * (attempt + 1), 65))
                 continue
             if r.status_code in (500, 502, 503, 504):
+                overloaded += 1
                 log(f'Gemini {model}: {r.status_code}, повтор {attempt + 1}')
-                time.sleep(8 * (attempt + 1))
+                if overloaded >= 3:
+                    raise _ModelDown(f'перегружена ({r.status_code})')
+                time.sleep(8 * overloaded)
                 continue
+            if r.status_code == 404:
+                raise _ModelDown('модель недоступна')
             raise LLMError(f'Gemini {r.status_code}: {r.text[:300]}')
-        raise LLMError('Gemini не ответил после повторов')
+        raise _ModelDown('не ответила после повторов')
 
     def groq_model(self) -> str:
         if self._groq_model:
