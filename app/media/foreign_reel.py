@@ -26,6 +26,27 @@ def _clean_hook(hook: str, fallback: str) -> str:
     if not 2 <= len(words) <= 8 or antislop.scan(hook, 'caption').hard:
         hook = fallback
     return ' '.join(hook.split()[:8])
+REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза"}}'
+
+class Fake(RuntimeError):
+    pass
+
+def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
+    import base64
+    parts = []
+    for k, t in enumerate((0.2, 0.5, 0.8)):
+        f = work / f'check{k}.jpg'
+        ff.ffmpeg(['-ss', f'{dur * t:.2f}', '-i', src, '-frames:v', '1', '-vf', 'scale=512:-2', '-q:v', '4', f])
+        parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(f.read_bytes()).decode()}})
+    parts.append({'text': REAL_CHECK.format(channel=video.get('channel', ''), title=video.get('title', ''))})
+    try:
+        from ..llm import parse_json
+        res = parse_json(llm._gemini(parts, json_mode=True, temperature=0.1))
+    except Exception as e:
+        raise Fake(f'проверка подлинности не прошла: {e}')
+    log(f'подлинность: {res}')
+    if not res.get('real') or float(res.get('confidence', 0)) < 0.6:
+        raise Fake(f"похоже на подделку: {res.get('reason', '')}")
 
 def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
@@ -34,6 +55,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     if info['duration'] < config.REEL_MIN_SEC:
         raise RuntimeError('ролик короче минимума')
     dur = min(info['duration'], config.REEL_MAX_SEC)
+    verify_real(llm, video, src, dur, work)
     segs, lang = ([], '')
     if info['audio']:
         audio = work / 'speech.mp3'
