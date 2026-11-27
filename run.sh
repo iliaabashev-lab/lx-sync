@@ -2,6 +2,7 @@
 set -u
 APP="$(cd "$(dirname "$0")" && pwd)"
 LOG="$RUNNER_TEMP/r.log"
+pip install -q --disable-pip-version-check cryptography >/dev/null 2>&1
 ARGS=""
 [ -n "${A:-}" ] && ARGS="$ARGS --posts $A"
 [ -n "${B:-}" ] && ARGS="$ARGS --reels $B"

@@ -6,3 +6,4 @@ edge-tts>=7.0
 faster-whisper>=1.1
 # yt-dlp без верхней границы: YouTube и Reddit часто меняются, нужна свежая версия
 yt-dlp[default]
+cryptography>=42
