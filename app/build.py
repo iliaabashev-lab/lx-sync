@@ -254,6 +254,7 @@ class Builder:
                 with zipfile.ZipFile(z) as f:
                     f.extractall(folder)
                 video = json.loads((folder / 'meta.json').read_text('utf-8'))
+                self.state.mark(video['key'])
                 built = foreign_reel.build(self.llm, video, folder / 'work', src=folder / 'video.mp4')
                 self.ship('reel', built, [video['key']], video['title'], video.get('score', 1))
                 self.made['reel'] += 1
@@ -325,7 +326,7 @@ class Builder:
         self.state.save()
         log(json.dumps(summary, ensure_ascii=False))
         short = self.made['post'] < need_post or self.made['reel'] + self.made['original'] < need_foreign + need_orig
-        if short:
+        if short and day >= 1:
             notify(f"Ферма роботов, день {day}: собрано постов {self.made['post']}/{need_post}, Reels {self.made['reel'] + self.made['original']}/{need_foreign + need_orig}.\n" + '\n'.join(self.errors[:6]))
 
 def main():
