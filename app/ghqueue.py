@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 import requests
 from .seal import seal_json, unseal_json
-KIND_CODE = {'post': 'a', 'reel': 'b'}
+KIND_CODE = {'post': 'a', 'reel': 'b', 'raw': 'r'}
 CODE_KIND = {v: k for k, v in KIND_CODE.items()}
 API = 'https://api.github.com'
 
@@ -63,6 +63,13 @@ class GitHub:
                 f.write(chunk)
         return dest
 
+    def put_text(self, path: str, text: str, message: str='update'):
+        r = self.s.get(f'{API}/repos/{self.repo}/contents/{path}', timeout=30)
+        body = {'message': message, 'content': base64.b64encode(text.encode()).decode()}
+        if r.status_code == 200:
+            body['sha'] = r.json()['sha']
+        self._req('PUT', f'{API}/repos/{self.repo}/contents/{path}', json=body)
+
     def read_json(self, path: str, default=None):
         r = self.s.get(f'{API}/repos/{self.repo}/contents/{path}', timeout=30)
         if r.status_code == 404:
@@ -87,7 +94,7 @@ class GitHub:
                 raise RuntimeError(f'GitHub запись {path}: {r.status_code} {r.text[:200]}')
             time.sleep(3)
         raise RuntimeError(f'не удалось записать {path}: конфликт версий')
-NAME_RE = re.compile('^(\\d{10})([ab])([0-9a-f]{8})\\.bin$')
+NAME_RE = re.compile('^(\\d{10})([abr])([0-9a-f]{8})\\.bin$')
 
 def asset_name(kind: str, built: dt.datetime, pid: str) -> str:
     return f"{built.strftime('%y%m%d%H%M')}{KIND_CODE[kind]}{pid}.bin"

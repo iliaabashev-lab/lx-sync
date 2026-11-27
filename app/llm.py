@@ -107,10 +107,12 @@ class LLM:
                 if 'PerDay' in r.text or 'per day' in r.text.lower():
                     self.gemini_day_exhausted = True
                     raise LLMError('Gemini: дневной лимит исчерпан')
+                log(f'Gemini {model}: 429, жду')
                 m = re.search('"retryDelay":\\s*"(\\d+)', r.text)
                 time.sleep(min(int(m.group(1)) + 1 if m else 20 * (attempt + 1), 65))
                 continue
             if r.status_code in (500, 502, 503, 504):
+                log(f'Gemini {model}: {r.status_code}, повтор {attempt + 1}')
                 time.sleep(8 * (attempt + 1))
                 continue
             raise LLMError(f'Gemini {r.status_code}: {r.text[:300]}')

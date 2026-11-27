@@ -13,7 +13,7 @@ from . import antislop, config, prompts
 from .ghqueue import GitHub, asset_name, parse_asset_name
 from .llm import LLM
 from .media import ff, foreign_reel, images, original_reel
-from .seal import seal
+from .seal import seal, unseal
 from .sources import news, videos
 from .state import State
 from .util import ROOT, download, hours_since, log, notify, short_hash, slug, utcnow
@@ -57,7 +57,7 @@ class Builder:
         return False
 
     def queue_counts(self) -> dict:
-        counts = {'post': 0, 'reel': 0}
+        counts = {'post': 0, 'reel': 0, 'raw': 0}
         if not self.gh:
             return counts
         for a in self.gh.list_assets(self.release):
@@ -104,13 +104,18 @@ class Builder:
     def plan_stories(self, n: int):
         if n <= 0:
             return
-        clusters = news.cluster(news.fetch_items(self.state))[:30]
+        clusters = news.cluster(news.fetch_items(self.state))[:20]
         if not clusters:
             self.errors.append('нет свежих новостей по теме')
             return
-        listing = '\n'.join((f"{i}. [{len({x['source'] for x in c['items']})} ист., {c['age_h']:.0f} ч] " + ' | '.join((x['title'] for x in c['items'][:3])) + f" :: {c['items'][0]['summary'][:200]}" for i, c in enumerate(clusters, 1)))
-        res = self.llm.chat(prompts.VOICE, prompts.PICK_STORIES.format(n=n, recent=', '.join(sorted(self.recent)) or 'ничего', items=listing), temperature=0.4)
-        for s in res.get('stories', []):
+        listing = '\n'.join((f"{i}. [{len({x['source'] for x in c['items']})} ист., {c['age_h']:.0f} ч] " + ' | '.join((x['title'] for x in c['items'][:2])) + f" :: {c['items'][0]['summary'][:140]}" for i, c in enumerate(clusters, 1)))
+        try:
+            res = self.llm.chat(prompts.VOICE, prompts.PICK_STORIES.format(n=n, recent=', '.join(sorted(self.recent)) or 'ничего', items=listing), temperature=0.4)
+            picked = res.get('stories', [])
+        except Exception as e:
+            log(f'отбор историй без LLM: {str(e)[:150]}')
+            picked = [{'cluster': i, 'format': 'long' if i % 2 else 'short', 'angle': 'новость', 'topic_key': slug(c['items'][0]['title'], 60)} for i, c in enumerate(clusters[:n + 2], 1)]
+        for s in picked:
             try:
                 c = clusters[int(s['cluster']) - 1]
             except (KeyError, ValueError, IndexError, TypeError):
@@ -189,9 +194,15 @@ class Builder:
     def build_foreign(self, n):
         if n <= 0:
             return
+        n += self.made['reel']
         cands = videos.rank(videos.youtube(self.state) + videos.reddit(self.state))[:30]
         cands = videos.classify(self.llm, cands)
         log(f'роликов после отбора: {len(cands)}')
+        yt_blocked = not os.getenv('YT_COOKIES_FILE')
+        wanted = [v for v in cands if v['platform'] == 'youtube'] if yt_blocked else []
+        if self.gh and wanted:
+            self.gh_put_wanted(wanted[:12])
+        cands = [v for v in cands if not (yt_blocked and v['platform'] == 'youtube')]
         attempts = 0
         for v in cands:
             if self.made['reel'] >= n or attempts >= n * 3 or (not self.budget_ok()):
@@ -209,6 +220,44 @@ class Builder:
                 self.state.mark(v['key'])
                 self.errors.append(f"ролик {v['url']}: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
+
+    def gh_put_wanted(self, wanted):
+        keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely')
+        data = {'at': utcnow().isoformat(), 'videos': [{k: v.get(k) for k in keep} for v in wanted]}
+        Path(self.state.root).mkdir(parents=True, exist_ok=True)
+        (Path(self.state.root) / 'c.bin').write_bytes(seal(json.dumps(data, ensure_ascii=False).encode()))
+        log(f'для ПК: {len(wanted)} роликов YouTube в data/c.bin')
+
+    def consume_raw(self, n):
+        if not self.gh:
+            return
+        raws = []
+        for a in self.gh.list_assets(self.release):
+            p = parse_asset_name(a['name'])
+            if p and p[0] == 'raw':
+                raws.append((p[1], a))
+        if raws:
+            ff.ensure_fonts()
+        for _, a in sorted(raws, key=lambda x: x[0]):
+            if self.made['reel'] >= n or not self.budget_ok():
+                return
+            folder = self.work / f"raw_{a['name'][:-4]}"
+            folder.mkdir(parents=True, exist_ok=True)
+            z = folder / 'raw.zip'
+            try:
+                self.gh.download_asset(a, z)
+                z.write_bytes(unseal(z.read_bytes()))
+                with zipfile.ZipFile(z) as f:
+                    f.extractall(folder)
+                video = json.loads((folder / 'meta.json').read_text('utf-8'))
+                built = foreign_reel.build(self.llm, video, folder / 'work', src=folder / 'video.mp4')
+                self.ship('reel', built, [video['key']], video['title'], video.get('score', 1))
+                self.made['reel'] += 1
+            except Exception as e:
+                self.errors.append(f"сырьё {a['name']}: {str(e)[:200]}")
+                log(traceback.format_exc()[-1500:])
+            finally:
+                self.gh.delete_asset(a['id'])
 
     def build_originals(self, n):
         while self.made['original'] < n and self.budget_ok():
@@ -237,6 +286,8 @@ class Builder:
         need_reel = max(0, quota['reel'] - counts['reel'])
         need_orig = min(quota['original'], need_reel)
         need_foreign = need_reel - need_orig
+        self.consume_raw(10)
+        need_foreign = max(0, need_foreign - self.made['reel'])
         log(f'день {day}, норма {quota}, в очереди {counts} → собрать постов {need_post}, чужих Reels {need_foreign}, своих {need_orig}')
         if need_post + need_orig + need_foreign:
             ff.ensure_fonts()

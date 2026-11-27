@@ -27,9 +27,9 @@ def _clean_hook(hook: str, fallback: str) -> str:
         hook = fallback
     return ' '.join(hook.split()[:8])
 
-def build(llm, video: dict, work: Path) -> dict:
+def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
-    src = videos.download(video['url'], work)
+    src = src or videos.download(video['url'], work)
     info = ff.probe(src)
     if info['duration'] < config.REEL_MIN_SEC:
         raise RuntimeError('ролик короче минимума')
