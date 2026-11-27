@@ -68,7 +68,11 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 break
             nxt = lines[i + 1]['start'] if i + 1 < len(lines) else dur
             mp3 = work / f'v{i}.mp3'
-            tts.synth(text, mp3)
+            try:
+                tts.synth(text, mp3)
+            except Exception as e:
+                log(f'фраза без озвучки: {e}')
+                continue
             d = ff.audio_duration(mp3)
             avail = max(0.6, nxt - start - 0.08)
             tempo = min(MAX_TEMPO, max(1.0, d / avail))

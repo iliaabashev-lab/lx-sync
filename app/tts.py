@@ -69,14 +69,23 @@ def gemini_synth(key: str, text: str, out: Path, voice: str=None) -> Path:
         raise RuntimeError(f'Gemini TTS {r.status_code}: {r.text[:200]}')
     raise RuntimeError('Gemini TTS не ответил')
 
-def synth(text: str, out: Path, voice=None, rate=None, retries=3) -> list:
+def synth(text: str, out: Path, voice=None, rate=None, retries=2) -> list:
+    import os
     last = None
-    for _ in range(retries):
+    for v in dict.fromkeys([voice or config.TTS_VOICE, 'ru-RU-SvetlanaNeural']):
+        for _ in range(retries):
+            try:
+                words = asyncio.run(_synth(text, str(out), v, rate or config.TTS_RATE))
+                if Path(out).exists() and Path(out).stat().st_size > 1000:
+                    return words
+                last = RuntimeError('edge-tts вернул пустой звук')
+            except Exception as e:
+                last = e
+    key = os.getenv('GEMINI_API_KEY')
+    if key:
         try:
-            words = asyncio.run(_synth(text, str(out), voice or config.TTS_VOICE, rate or config.TTS_RATE))
-            if Path(out).stat().st_size > 1000:
-                return words
-            last = RuntimeError('edge-tts вернул пустой звук')
+            gemini_synth(key, text, Path(out))
+            return []
         except Exception as e:
             last = e
-    raise RuntimeError(f'озвучка не удалась: {last}')
+    raise RuntimeError(f'озвучка не удалась ({text[:60]!r}): {last}')
