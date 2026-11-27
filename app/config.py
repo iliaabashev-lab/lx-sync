@@ -1,0 +1,37 @@
+import os
+import re
+MSK_OFFSET_H = 3
+PHASES = [(1, 14, 1, 1, 0), (15, 21, 3, 3, 1), (22, None, 5, 5, 2)]
+
+def quota_for_day(day: int) -> dict:
+    day = max(1, int(day))
+    for first, last, posts, reels, original in PHASES:
+        if day >= first and (last is None or day <= last):
+            return {'post': posts, 'reel': reels, 'original': original}
+    return {'post': 0, 'reel': 0, 'original': 0}
+VIDEO_MAX_AGE_H = 72
+VIDEO_MEGA_MAX_AGE_H = 168
+VIDEO_MEGA_MIN_VIEWS = 500000
+NEWS_MAX_AGE_H = 72
+NEWS_HARD_MAX_AGE_H = 168
+PACKAGE_TTL_H = {'post': 40, 'reel': 60}
+REEL_MIN_SEC = 6
+REEL_MAX_SEC = 90
+ORIGINAL_REEL_TARGET_SEC = (22, 40)
+LONG_POST_CHARS = (1500, 2100)
+SHORT_POST_CHARS = (350, 800)
+IG_CAPTION_LIMIT = 2200
+YOUTUBE_QUERIES = ['humanoid robot', 'robot dog', 'Unitree robot', 'Boston Dynamics Atlas', 'Figure AI robot', 'Tesla Optimus', 'robot fail', 'humanoid robot factory', '人形机器人', 'ヒューマノイド ロボット']
+REDDIT_SUBS = ['robotics', 'singularity', 'Futurology', 'interestingasfuck', 'nextfuckinglevel', 'Damnthatsinteresting', 'BeAmazed', 'Unitree']
+RSS_FEEDS = ['https://www.therobotreport.com/feed/', 'https://www.therobotreport.com/category/robots-platforms/humanoids/feed/', 'https://spectrum.ieee.org/feeds/topic/robotics.rss', 'https://techcrunch.com/category/robotics/feed/', 'https://www.sciencedaily.com/rss/computers_math/robotics.xml', 'https://interestingengineering.com/rss', 'https://electrek.co/feed/', 'https://www.theverge.com/rss/index.xml', 'https://cnevpost.com/feed/', 'https://www.scmp.com/rss/36/feed', 'https://humanoidsdaily.com/feed', 'https://www.humanoid.guide/feed/', 'https://www.cnx-software.com/feed/', 'https://www.engadget.com/rss.xml', 'https://arstechnica.com/feed/', 'https://habr.com/ru/rss/hubs/robot/articles/', 'https://3dnews.ru/news/rss/']
+TOPIC_RE = re.compile('robot|humanoid|unitree|optimus|boston dynamics|figure (ai|0\\d)|agibot|ubtech|astribot|\\b1x\\b|neo gamma|agility|apptronik|quadruped|exoskeleton|робот|андроид|гуманоид|робособак|机器人|ロボット', re.I)
+OFFICIAL_SOURCES = ['unitree', 'boston dynamics', 'figure', 'tesla', 'optimus', '1x', 'agibot', 'ubtech', 'astribot', 'agility robotics', 'apptronik', 'sanctuary', 'fourier', 'xpeng', 'engineai', 'kepler', 'galbot', 'limx', 'deep robotics', 'booster robotics', 'toyota research', 'honda', 'kawasaki', 'mentee', 'neura robotics', 'pal robotics', 'pudu', 'dobot', 'leju']
+GEMINI_MODEL = os.getenv('GEMINI_MODEL') or 'gemini-3.8-flash'
+GEMINI_MIN_INTERVAL_S = float(os.getenv('GEMINI_MIN_INTERVAL_S', '4.5'))
+GROQ_TEXT_MODELS = ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile']
+GROQ_STT_MODEL = os.getenv('GROQ_STT_MODEL', 'whisper-large-v3')
+TTS_VOICE = os.getenv('TTS_VOICE', 'ru-RU-DmitryNeural')
+TTS_RATE = os.getenv('TTS_RATE', '+8%')
+RUN_BUDGET_MIN = float(os.getenv('RUN_BUDGET_MIN', '38'))
+SLOP_GATE = 22
+QUEUE_TAG = 'v0'
