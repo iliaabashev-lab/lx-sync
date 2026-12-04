@@ -69,6 +69,42 @@ def keep_rows(subs) -> tuple:
         return (bottom, 1.0)
     raise Fake('вшитые субтитры посередине кадра: убрать их без порчи картинки нельзя')
 
+def measure_caption(src, dur, band, work: Path) -> list:
+    try:
+        import numpy as np
+        from PIL import Image
+        top, bottom = sorted((min(1.0, max(0.0, float(x))) for x in band[:2]))
+        ff.ffmpeg(['-i', src, '-t', f'{dur:.2f}', '-vf', f'fps={20 / dur:.4f},scale=540:-2,format=gray', str(work / 'cap%02d.png')])
+        frames = sorted(work.glob('cap*.png'))
+        acc = None
+        for f in frames:
+            a = np.asarray(Image.open(f), dtype=np.int16)
+            d = max(2, a.shape[1] // 180)
+            br, dk = (a > 200, a < 80)
+            edge = br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])
+            row = edge.sum(axis=1).astype(float)
+            acc = row if acc is None else acc + row
+        h = len(acc)
+        lo, hi = (max(0, int((top - 0.08) * h)), min(h, int((bottom + 0.08) * h)))
+        zone = acc[lo:hi] / max(1, len(frames))
+        if zone.max() < 4:
+            return band
+        peak = int(zone.argmax())
+        med = float(np.median(zone))
+        thr = med + (zone.max() - med) * 0.5
+        a0 = peak
+        while a0 > 0 and zone[a0 - 1] >= thr:
+            a0 -= 1
+        b0 = peak
+        while b0 < len(zone) - 1 and zone[b0 + 1] >= thr:
+            b0 += 1
+        res = [max(0.0, (lo + a0) / h - 0.005), min(1.0, (lo + b0 + 1) / h + 0.005)]
+        log(f'подписи исходника по пикселям: {res[0]:.3f}–{res[1]:.3f} (Gemini: {top:.2f}–{bottom:.2f})')
+        return res
+    except Exception as e:
+        log(f'замер подписей не удался: {str(e)[:120]}')
+        return band
+
 def cover_style(subs, w, h, vertical) -> tuple:
     top, bottom = sorted((min(1.0, max(0.0, float(x))) for x in subs[:2]))
     if vertical:
@@ -89,12 +125,12 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     if min(info['w'], info['h']) < 1080:
         raise Fake(f"качество ниже 1080p ({info['w']}×{info['h']})")
     dur = min(info['duration'], config.REEL_MAX_SEC)
-    real = verify_real(llm, video, src, dur, work)
+    check = verify_real(llm, video, src, dur, work)
     cover = None
     try:
-        rows = keep_rows(real.get('subs'))
+        rows = keep_rows(check.get('subs'))
     except Fake:
-        rows, cover = ((0.0, 1.0), real['subs'])
+        rows, cover = ((0.0, 1.0), measure_caption(src, dur, check['subs'], work))
     segs, lang = ([], '')
     if info['audio']:
         audio = work / 'speech.mp3'
@@ -205,7 +241,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv')
     vf += f';[fv]{ff.subtitles_filter(ass)}[v]'
     loud = 'loudnorm=I=-14:TP=-1.5:LRA=11'
-    tune = music.make(real.get('music'), real.get('bpm'), dur, work / 'music.wav')
+    tune = music.make(check.get('music'), check.get('bpm'), dur, work / 'music.wav')
     mi = inputs.count('-i')
     if tune:
         inputs += ['-i', tune]

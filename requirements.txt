@@ -7,3 +7,4 @@ faster-whisper>=1.1
 yt-dlp[default]
 cryptography>=42
 google-genai>=1.20
+numpy>=1.26
