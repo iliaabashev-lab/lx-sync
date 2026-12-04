@@ -51,7 +51,7 @@ class GitHub:
     def upload_asset(self, release: dict, path: Path, name: str) -> dict:
         url = f"https://uploads.github.com/repos/{self.repo}/releases/{release['id']}/assets"
         with open(path, 'rb') as f:
-            return self._req('POST', url, params={'name': name}, data=f, headers={'Content-Type': 'application/octet-stream'}, timeout=300).json()
+            return self._req('POST', url, params={'name': name}, data=f, headers={'Content-Type': 'application/octet-stream'}, timeout=900).json()
 
     def delete_asset(self, asset_id: int):
         self._req('DELETE', f'{API}/repos/{self.repo}/releases/assets/{asset_id}', ok=(204, 404))

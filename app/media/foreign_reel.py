@@ -65,7 +65,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         segs = [s for s in tr['segments'] if s['text'] and s.get('no_speech', 0) < 0.6]
     words = sum((len(s['text'].split()) for s in segs))
     coverage = sum((min(s['end'], dur) - s['start'] for s in segs if s['start'] < dur)) / dur
-    speech = words >= 8 and coverage >= 0.2 and (not lang.startswith(('ru', 'russian')))
+    reliable = lang[:2] in ('en', 'zh', 'ja', 'ko', 'de', 'fr', 'es', 'it', 'pt', 'uk', 'pl', 'tr')
+    speech = words >= 8 and coverage >= 0.2 and reliable
     log(f"речь: {speech} (язык {lang or '—'}, слов {words}, покрытие {coverage:.0%})")
     transcript = ' '.join((s['text'] for s in segs))[:1500] if segs else 'нет'
     pack = llm.chat(prompts.VOICE, prompts.REEL_PACKAGE.format(channel=video['channel'], title=video['title'], description=video['description'][:500], transcript=transcript, style=antislop.STYLE_RULES), temperature=0.8)
