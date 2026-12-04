@@ -113,7 +113,9 @@ def classify(llm, videos: list) -> list:
         if not x or not x.get('real') or float(x.get('score', 0)) < 6:
             continue
         v['speech_likely'] = bool(x.get('speech'))
-        v['score'] = round(v['score'] * (0.5 + float(x['score']) / 10), 3)
+        v['kind'] = 'fun' if x.get('kind') == 'fun' else 'science'
+        v['subs_likely'] = bool(x.get('subs'))
+        v['score'] = round(v['score'] * (0.5 + float(x['score']) / 10) * (0.6 if v['subs_likely'] else 1.0), 3)
         out.append(v)
     return sorted(out, key=lambda v: -v['score'])
 

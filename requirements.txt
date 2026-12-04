@@ -6,3 +6,4 @@ edge-tts>=7.0
 faster-whisper>=1.1
 yt-dlp[default]
 cryptography>=42
+google-genai>=1.20

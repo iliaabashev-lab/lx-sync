@@ -413,7 +413,7 @@ class Builder:
         return queries
 
     def write_wanted(self):
-        keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely')
+        keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely', 'kind', 'subs_likely')
         data = {'at': utcnow().isoformat(), 'videos': [{k: v.get(k) for k in keep} for v in self.wanted]}
         Path(self.state.root).mkdir(parents=True, exist_ok=True)
         (Path(self.state.root) / 'c.bin').write_bytes(seal(json.dumps(data, ensure_ascii=False).encode()))
@@ -445,11 +445,23 @@ class Builder:
                 built = foreign_reel.build(self.llm, video, folder / 'work', src=folder / 'video.mp4')
                 if self.ship('reel', built, [video['key']], video['title'], video.get('score', 1)):
                     self.made['reel'] += 1
+                    self.preview(built, video['key'])
             except Exception as e:
                 self.errors.append(f"сырьё {a['name']}: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
             finally:
                 self.gh.delete_asset(a['id'])
+
+    def preview(self, built, key):
+        try:
+            reel = Path(built['media'][0])
+            jpg = self.work / f'preview_{short_hash(key)}.jpg'
+            d = max(1.0, ff.probe(reel)['duration'])
+            ff.ffmpeg(['-i', reel, '-vf', f'fps={6 / d:.5f},scale=360:-2,tile=6x1', '-frames:v', '1', jpg])
+            self.gh.upload_asset(self.gh.queue_release('v0'), jpg, jpg.name)
+            log(f'превью: {jpg.name}')
+        except Exception as e:
+            log(f'превью не сделано: {str(e)[:150]}')
 
     def build_originals(self, n):
         while self.made['original'] < n and self.budget_ok() and self.free_slots():

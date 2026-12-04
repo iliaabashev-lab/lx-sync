@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 from . import config
+from .util import log
 
 async def _synth(text, out, voice, rate):
     import edge_tts
@@ -52,17 +53,22 @@ def gemini_synth(key: str, text: str, out: Path, voice: str=None, style: str=Non
     import wave
     import requests
     model = _gemini_tts_model(key)
-    body = {'contents': [{'parts': [{'text': (style or STYLE) + ' Названия моделей произноси по-английски.\n\n' + text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or (os.getenv('GEMINI_TTS_VOICE') or VOICE)}}}}}
+    body = {'contents': [{'parts': [{'text': style + '\n\n' + text if style else text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or (os.getenv('GEMINI_TTS_VOICE') or VOICE)}}}}}
     for attempt in range(3):
         r = requests.post(f'{GEMINI}/models/{model}:generateContent', json=body, headers={'x-goog-api-key': key}, timeout=180)
         if r.status_code == 200:
             part = r.json()['candidates'][0]['content']['parts'][0]['inlineData']
             pcm = base64.b64decode(part['data'])
             m = re.search('rate=(\\d+)', part.get('mimeType', ''))
+            rate = int(m.group(1)) if m else 24000
+            secs = len(pcm) / 2 / rate
+            if secs > len(text) / 9 + 2.5 and attempt < 2:
+                log(f'озвучка длиннее текста ({secs:.1f} с на {len(text)} знаков), повтор')
+                continue
             with wave.open(str(out), 'wb') as w:
                 w.setnchannels(1)
                 w.setsampwidth(2)
-                w.setframerate(int(m.group(1)) if m else 24000)
+                w.setframerate(rate)
                 w.writeframes(pcm)
             return out
         if r.status_code in (429, 500, 503) and attempt < 2:

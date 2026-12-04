@@ -1,6 +1,6 @@
 import re
 from pathlib import Path
-from .. import antislop, config, prompts, tts
+from .. import antislop, config, music, prompts, tts
 from ..sources import videos
 from ..util import log
 from . import ff
@@ -26,7 +26,8 @@ def _clean_hook(hook: str, fallback: str) -> str:
     if not 2 <= len(words) <= 8 or antislop.scan(hook, 'caption').hard:
         hook = fallback
     return ' '.join(hook.split()[:8])
-REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\nТема блога: человекоподобные роботы, роботы-курьеры и робособаки. Если главный объект в кадре другой\n(мотоцикл, машина, дрон, манипулятор, человек), ответь real=false с причиной «не по теме».\n\nЕщё найди вшитый в картинку текст субтитров или подписей (не логотип канала в углу): на каком участке высоты\nкадра он стоит хотя бы на одном кадре. subs = [верх, низ] в долях высоты кадра (0 = верхний край, 1 = нижний),\nплотно по границам букв, без запаса; null, если такого текста нет.\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза", "subs": [0.78, 0.92] или null}}'
+REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\nТема блога: человекоподобные роботы, роботы-курьеры и робособаки. Если главный объект в кадре другой\n(мотоцикл, машина, дрон, манипулятор, человек), ответь real=false с причиной «не по теме».\n{mode}\n\nЕщё найди вшитый в картинку текст субтитров или подписей (не логотип канала в углу): на каком участке высоты\nкадра он стоит хотя бы на одном кадре. subs = [верх, низ] в долях высоты кадра (0 = верхний край, 1 = нижний),\nплотно по границам букв, без запаса; null, если такого текста нет.\n\nИ подбери фоновую инструментальную музыку под настроение ролика: music = короткое описание на английском\n(жанр, 2–3 инструмента, настроение: драйвовое для трюков, боёв и скорости, спокойное для научных и тонких работ),\nbpm = темп 60–150.\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза", "subs": [0.78, 0.92] или null,\n"music": "upbeat synthwave, punchy drums, bright arps", "bpm": 118}}'
+FUN_MODE = 'Это развлекательный ролик: монтаж, косплей, мокап, нарезка, мультяшная или стилизованная анимация роботов допустимы (real=true), люди рядом с роботами тоже. real=false только для ИИ-видео, которое выдаёт себя за настоящую съёмку, и для ролика не по теме.'
 
 class Fake(RuntimeError):
     pass
@@ -38,7 +39,8 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
         f = work / f'check{k}.jpg'
         ff.ffmpeg(['-ss', f'{dur * t:.2f}', '-i', src, '-frames:v', '1', '-vf', 'scale=512:-2', '-q:v', '4', f])
         parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(f.read_bytes()).decode()}})
-    parts.append({'text': REAL_CHECK.format(channel=video.get('channel', ''), title=video.get('title', ''))})
+    mode = FUN_MODE if video.get('kind') == 'fun' else ''
+    parts.append({'text': REAL_CHECK.format(channel=video.get('channel', ''), title=video.get('title', ''), mode=mode)})
     try:
         from ..llm import parse_json
         res = parse_json(llm._gemini(parts, json_mode=True, temperature=0.1))
@@ -76,7 +78,7 @@ def cover_style(subs, w, h, vertical) -> tuple:
     else:
         fh = 1180 * h / w
         y, band = ((ff.H - fh) / 2 + (top + bottom) / 2 * fh, (bottom - top) * fh)
-    return (int(y), int(min(160, max(110, band * 1.9))))
+    return (int(y), int(min(120, max(44, band * 1.5))))
 
 def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
@@ -84,6 +86,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     info = ff.probe(src)
     if info['duration'] < config.REEL_MIN_SEC:
         raise RuntimeError('ролик короче минимума')
+    if min(info['w'], info['h']) < 1080:
+        raise Fake(f"качество ниже 1080p ({info['w']}×{info['h']})")
     dur = min(info['duration'], config.REEL_MAX_SEC)
     real = verify_real(llm, video, src, dur, work)
     cover = None
@@ -155,9 +159,18 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
             fc = ';'.join(chains) + f';{mix}amix=inputs={len(placed)}:normalize=0:duration=longest,apad=whole_dur={dur:.2f}[vo]'
             voice_wav = work / 'voice.wav'
             ff.ffmpeg([*args, '-filter_complex', fc, '-map', '[vo]', '-t', f'{dur:.2f}', '-ac', '2', voice_wav])
+            try:
+                said = ' '.join((s['text'] for s in llm.transcribe(voice_wav)['segments']))
+                want = sum((len(p['text'].split()) for p in placed))
+                log(f'озвучка: {len(said.split())} слов при {want} в переводе: {said[:300]}')
+            except Exception as e:
+                log(f'контроль озвучки не прошёл: {str(e)[:120]}')
             subs = []
+            if cover:
+                cy, fs = cover_style(cover, info['w'], info['h'], info['w'] / info['h'] <= 0.7)
+                cover_chars = max(6, int(1000 / (0.66 * fs)))
             for p in placed:
-                chunks = ff.wrap_chunks(p['text'], 18 if cover else 44)
+                chunks = ff.wrap_chunks(p['text'], cover_chars if cover else 44)
                 total = sum((len(c) for c in chunks))
                 t = p['start']
                 for c in chunks:
@@ -165,15 +178,15 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                     subs.append({'start': t, 'end': t + span, 'style': 'Sub', 'text': c})
                     t += span
             if cover and subs:
-                cy, fs = cover_style(cover, info['w'], info['h'], info['w'] / info['h'] <= 0.7)
-                log(f'вшитые подписи посередине: закрываем своими, y={cy}, шрифт {fs}')
+                log(f'вшитые подписи посередине: наши встают на их место, y={cy}, кегль {fs}')
                 subs[0]['start'] = 0
                 for a, b in zip(subs, subs[1:]):
                     a['end'] = b['start']
                 subs[-1]['end'] = dur
                 for e in subs:
                     e['text'] = e['text'].upper()
-                    e['tags'] = f'{{\\an5\\pos(540,{cy})\\fs{fs}\\bord10}}'
+                    k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
+                    e['tags'] = f'{{\\an5\\pos(540,{cy})\\fs{k}\\bord6\\q2}}'
             elif cover:
                 raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
             events += subs
@@ -192,10 +205,17 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv')
     vf += f';[fv]{ff.subtitles_filter(ass)}[v]'
     loud = 'loudnorm=I=-14:TP=-1.5:LRA=11'
+    tune = music.make(real.get('music'), real.get('bpm'), dur, work / 'music.wav')
+    mi = inputs.count('-i')
+    if tune:
+        inputs += ['-i', tune]
+        fade = f'afade=t=in:d=1,afade=t=out:st={max(0.0, dur - 2):.2f}:d=2'
     if speech:
-        af = f'[1:a]{loud}[a]'
+        af = f'[1:a]{loud}[vo];[{mi}:a]loudnorm=I=-29:TP=-8,{fade}[mu];[vo][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[1:a]{loud}[a]'
     elif info['audio']:
-        af = f'[0:a]aresample=48000,{loud}[a]'
+        af = f'[0:a]aresample=48000,loudnorm=I=-16:TP=-2[or];[{mi}:a]loudnorm=I=-24:TP=-6,{fade}[mu];[or][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[0:a]aresample=48000,{loud}[a]'
+    elif tune:
+        af = f'[{mi}:a]loudnorm=I=-16:TP=-2,{fade}[a]'
     else:
         inputs += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
         af = '[1:a]anull[a]'
