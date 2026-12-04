@@ -61,9 +61,9 @@ def keep_rows(subs) -> tuple:
     top, bottom = (max(0.0, top - 0.03), min(1.0, bottom + 0.03))
     if bottom - top < 0.02:
         return (0.0, 1.0)
-    if top >= 1 - bottom and top >= 0.55:
+    if top >= 1 - bottom and top >= 0.75:
         return (0.0, top)
-    if 1 - bottom > top and 1 - bottom >= 0.55:
+    if 1 - bottom > top and 1 - bottom >= 0.75:
         return (bottom, 1.0)
     raise Fake('вшитые субтитры посередине кадра: убрать их без порчи картинки нельзя')
 
@@ -202,4 +202,4 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     out = work / 'reel.mp4'
     ff.ffmpeg([*inputs, '-filter_complex', f'{vf};{af}', '-map', '[v]', '-map', '[a]', '-t', f'{dur:.2f}', *ff.X264, *ff.AAC, '-movflags', '+faststart', '-map_metadata', '-1', out], timeout=1200)
     tags = [t.strip('# ').lower() for t in pack.get('hashtags', []) if str(t).strip('# ')][:5]
-    return {'media': [out], 'format': 'reel', 'caption': caption, 'hashtags': tags, 'credit': f"Видео: {video['channel']} ({('YouTube' if video['platform'] == 'youtube' else 'Reddit')})", 'topic_key': str(pack.get('topic_key') or video['key'])[:60], 'meta': {'speech': speech, 'lang': lang, 'hook': hook, 'duration': round(dur, 1)}}
+    return {'media': [out], 'format': 'reel', 'caption': caption, 'hashtags': tags, 'credit': f"Видео: {video['channel']} ({('YouTube' if video.get('platform', 'youtube') == 'youtube' else 'Reddit')})", 'topic_key': str(pack.get('topic_key') or video['key'])[:60], 'meta': {'speech': speech, 'lang': lang, 'hook': hook, 'duration': round(dur, 1)}}
