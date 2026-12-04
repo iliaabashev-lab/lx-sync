@@ -7,6 +7,8 @@ if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ -f "$GITHUB_WORKSPACE/go" ]; then
   read -r A B C _ < "$GITHUB_WORKSPACE/go" || true
 fi
 [ "${A:-}" = "d" ] && A="" && B="" && C=""
+MOD=app.build
+[ "${A:-}" = "v" ] && MOD=app.voices && A="" && B="" && C=""
 ARGS=""
 [ -n "${A:-}" ] && ARGS="$ARGS --posts $A"
 [ -n "${B:-}" ] && ARGS="$ARGS --reels $B"
@@ -30,7 +32,7 @@ ARGS=""
   fi
   cd "$GITHUB_WORKSPACE"
   pip install -q --disable-pip-version-check -r requirements.txt
-  python -m app.build $ARGS
+  python -m $MOD $ARGS
 ) > "$LOG" 2>&1
 code=$?
 echo "exit=$code" >> "$LOG"

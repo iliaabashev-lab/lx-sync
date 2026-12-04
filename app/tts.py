@@ -42,7 +42,7 @@ def _gemini_tts_model(key: str) -> str:
     _tts_model = max(cands, key=ver)
     return _tts_model
 
-def gemini_synth(key: str, text: str, out: Path, voice: str=None) -> Path:
+def gemini_synth(key: str, text: str, out: Path, voice: str=None, style: str=None) -> Path:
     import base64
     import os
     import re
@@ -50,7 +50,7 @@ def gemini_synth(key: str, text: str, out: Path, voice: str=None) -> Path:
     import wave
     import requests
     model = _gemini_tts_model(key)
-    body = {'contents': [{'parts': [{'text': 'Прочитай по-русски как ведущий техноблога о роботах: живо, уверенно, в хорошем темпе, без пафоса и без длинных пауз между фразами. Названия моделей произноси по-английски.\n\n' + text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or (os.getenv('GEMINI_TTS_VOICE') or 'Charon')}}}}}
+    body = {'contents': [{'parts': [{'text': (style or 'Прочитай по-русски как ведущий техноблога о роботах: живо, уверенно, в хорошем темпе, без пафоса и без длинных пауз между фразами.') + ' Названия моделей произноси по-английски.\n\n' + text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or (os.getenv('GEMINI_TTS_VOICE') or 'Charon')}}}}}
     for attempt in range(3):
         r = requests.post(f'{GEMINI}/models/{model}:generateContent', json=body, headers={'x-goog-api-key': key}, timeout=180)
         if r.status_code == 200:
