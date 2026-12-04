@@ -81,6 +81,9 @@ def rank(videos: list) -> list:
     for v in videos:
         if not config.REEL_MIN_SEC <= v['duration'] <= config.REEL_MAX_SEC:
             continue
+        about = f"{v.get('title', '')} {v.get('description', '')[:300]}"
+        if not config.REEL_SUBJECT_RE.search(about):
+            continue
         age = max(1.0, hours_since(parse_iso(v['published'])))
         mega = v['views'] >= config.VIDEO_MEGA_MIN_VIEWS or v.get('trend')
         if age > config.VIDEO_MAX_AGE_H and (not (mega and age <= config.VIDEO_MEGA_MAX_AGE_H)):
@@ -90,7 +93,7 @@ def rank(videos: list) -> list:
         official = any((b in v['channel'].lower() for b in config.OFFICIAL_SOURCES))
         freshness = 1.0 if age <= 24 else 0.8 if age <= 72 else 0.5
         v['age_h'] = round(age, 1)
-        v['score'] = round(math.log10(velocity + 10) * (1 + min(engagement, 0.15) * 4) * freshness * (1.25 if official else 1.0), 3)
+        v['score'] = round(math.log10(velocity + 10) * (1 + min(engagement, 0.15) * 4) * freshness * (1.25 if official else 1.0) * (1.6 if config.HUMANOID_RE.search(about) else 1.0), 3)
         keep.append(v)
     return sorted(keep, key=lambda v: -v['score'])
 

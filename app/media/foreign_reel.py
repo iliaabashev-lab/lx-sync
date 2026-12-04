@@ -26,7 +26,7 @@ def _clean_hook(hook: str, fallback: str) -> str:
     if not 2 <= len(words) <= 8 or antislop.scan(hook, 'caption').hard:
         hook = fallback
     return ' '.join(hook.split()[:8])
-REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза"}}'
+REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\nТема блога: человекоподобные роботы, роботы-курьеры и робособаки. Если главный объект в кадре другой\n(мотоцикл, машина, дрон, манипулятор, человек), ответь real=false с причиной «не по теме».\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза"}}'
 
 class Fake(RuntimeError):
     pass
@@ -113,6 +113,10 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 ms = int(p['start'] * 1000)
                 chains.append(f"[{k}:a]aresample=48000,atempo={p['tempo']:.3f},adelay={ms}|{ms}[p{k}]")
             mix = ''.join((f'[p{k}]' for k in range(len(placed))))
+            end = placed[-1]['start'] + placed[-1]['len'] + 0.8
+            if end < dur:
+                dur = max(float(config.REEL_MIN_SEC), end)
+                events[0]['end'] = dur
             fc = ';'.join(chains) + f';{mix}amix=inputs={len(placed)}:normalize=0:duration=longest,apad=whole_dur={dur:.2f}[vo]'
             voice_wav = work / 'voice.wav'
             ff.ffmpeg([*args, '-filter_complex', fc, '-map', '[vo]', '-t', f'{dur:.2f}', '-ac', '2', voice_wav])
@@ -131,9 +135,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     ass.write_text(ff.ass_doc(events), 'utf-8')
     vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv') + f';[fv]{ff.subtitles_filter(ass)}[v]'
     loud = 'loudnorm=I=-14:TP=-1.5:LRA=11'
-    if speech and info['audio']:
-        af = f'[0:a]aresample=48000,volume=0.6[o];[1:a]asplit=2[s1][s2];[o][s1]sidechaincompress=threshold=0.012:ratio=16:attack=10:release=400[d];[d][s2]amix=inputs=2:duration=first:normalize=0,{loud}[a]'
-    elif speech:
+    if speech:
         af = f'[1:a]{loud}[a]'
     elif info['audio']:
         af = f'[0:a]aresample=48000,{loud}[a]'

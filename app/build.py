@@ -102,12 +102,23 @@ class Builder:
                 if s['status'] != 'scheduled' or s.get('post_id') in (None, '', 'dry', 'local') or (not self.zernio):
                     continue
                 at = dt.datetime.combine(dt.date.fromisoformat(date), dt.time(s['at'] // 60, s['at'] % 60))
-                if at > now.replace(tzinfo=None) - dt.timedelta(minutes=10):
+                future = at > now.replace(tzinfo=None) + dt.timedelta(minutes=config.SCHEDULE_LEAD_MIN)
+                if not future and at > now.replace(tzinfo=None) - dt.timedelta(minutes=10):
                     continue
                 try:
                     st = self.zernio.status(s['post_id'])
                 except ZernioError as e:
-                    log(f"статус {s['post_id']}: {e}")
+                    if future and ' 404 ' in str(e):
+                        st = {'status': 'cancelled', 'error': ''}
+                    else:
+                        log(f"статус {s['post_id']}: {e}")
+                        continue
+                if future:
+                    if st['status'] in ('cancelled', 'draft', 'deleted'):
+                        log(f"пост {s['post_id']} снят в Zernio вручную: слот {date} {s['at']} свободен")
+                        for k in ('post_id', 'title', 'topic_key', 'real_kind', 'format'):
+                            s.pop(k, None)
+                        s['status'] = 'pending'
                     continue
                 if st['status'] == 'published':
                     s['status'] = 'done'
@@ -145,6 +156,26 @@ class Builder:
         if gone:
             log(f'снято из Zernio: {len(gone)}')
             notify(f"Ферма роботов: сняты с публикации ({('пауза' if paused else 'сверх нормы')}):\n" + '\n'.join(gone))
+
+    def cancel_requested(self):
+        want = set(self.state.farm.get('cancel') or [])
+        done = set(self.state.farm.get('cancelled') or [])
+        for key, plan in self.state.farm.get('plans', {}).items():
+            for s in plan:
+                pid = s.get('post_id')
+                if pid in want and pid not in done and (s['status'] == 'scheduled'):
+                    try:
+                        self.zernio.delete(pid)
+                    except ZernioError as e:
+                        if ' 404 ' not in str(e):
+                            log(f'не удалось снять {pid}: {e}')
+                            continue
+                    log(f"снято по просьбе владельца: {key} {s.get('title', '')[:60]}")
+                    for k in ('post_id', 'title', 'topic_key', 'real_kind', 'format'):
+                        s.pop(k, None)
+                    s['status'] = 'pending'
+                    done.add(pid)
+        self.state.farm['cancelled'] = sorted(done)[-50:]
 
     def release_dry(self):
         now = msk_now()
@@ -445,6 +476,7 @@ class Builder:
             log('ZERNIO_API_KEY не задан: пробный прогон, публикации собираются, но никуда не отправляются')
         if self.zernio:
             self.release_dry()
+            self.cancel_requested()
         if not manual or sync_only:
             self.enforce_quota(paused)
         self.check_previous()

@@ -14,6 +14,8 @@ def apply_control(farm: dict, control: dict) -> dict:
     if start and start != farm.get('start_date'):
         farm['start_date'] = start
         farm['plans'] = {k: v for k, v in (farm.get('plans') or {}).items() if has_real_posts(v)}
+    if control.get('cancel'):
+        farm['cancel'] = list(control['cancel'])
     for key in ('paused', 'level'):
         if key in control:
             farm[key] = control[key]
