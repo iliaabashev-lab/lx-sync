@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 import requests
 from .ghqueue import GitHub
-from .tts import gemini_synth
+from .tts import STYLE, gemini_synth
 from .util import log
 TEXT = 'Актриса в костюме захвата движения управляет сразу шестью человекоподобными роботами. Каждый робот повторяет её движения с задержкой меньше десятой доли секунды.'
 STYLE = 'Прочитай ровно и спокойно, как диктор новостей: без эмоций, без пафоса, в среднем темпе.'

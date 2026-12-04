@@ -18,6 +18,8 @@ async def _synth(text, out, voice, rate):
                 words.append({'start': start, 'end': start + chunk['duration'] / 10000000.0, 'text': chunk['text']})
     return words
 GEMINI = 'https://generativelanguage.googleapis.com/v1beta'
+VOICE = 'Schedar'
+STYLE = 'Прочитай по-русски ровно и спокойно, как диктор новостей: без эмоций, без пафоса, в среднем темпе.'
 _tts_model = None
 
 def _gemini_tts_model(key: str) -> str:
@@ -50,7 +52,7 @@ def gemini_synth(key: str, text: str, out: Path, voice: str=None, style: str=Non
     import wave
     import requests
     model = _gemini_tts_model(key)
-    body = {'contents': [{'parts': [{'text': (style or 'Прочитай по-русски как ведущий техноблога о роботах: живо, уверенно, в хорошем темпе, без пафоса и без длинных пауз между фразами.') + ' Названия моделей произноси по-английски.\n\n' + text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or (os.getenv('GEMINI_TTS_VOICE') or 'Charon')}}}}}
+    body = {'contents': [{'parts': [{'text': (style or STYLE) + ' Названия моделей произноси по-английски.\n\n' + text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or (os.getenv('GEMINI_TTS_VOICE') or VOICE)}}}}}
     for attempt in range(3):
         r = requests.post(f'{GEMINI}/models/{model}:generateContent', json=body, headers={'x-goog-api-key': key}, timeout=180)
         if r.status_code == 200:
@@ -72,6 +74,13 @@ def gemini_synth(key: str, text: str, out: Path, voice: str=None, style: str=Non
 def synth(text: str, out: Path, voice=None, rate=None, retries=2) -> list:
     import os
     last = None
+    key = os.getenv('GEMINI_API_KEY')
+    if key:
+        try:
+            gemini_synth(key, text, Path(out))
+            return []
+        except Exception as e:
+            last = e
     for v in dict.fromkeys([voice or config.TTS_VOICE, 'ru-RU-SvetlanaNeural']):
         for _ in range(retries):
             try:
@@ -81,11 +90,4 @@ def synth(text: str, out: Path, voice=None, rate=None, retries=2) -> list:
                 last = RuntimeError('edge-tts вернул пустой звук')
             except Exception as e:
                 last = e
-    key = os.getenv('GEMINI_API_KEY')
-    if key:
-        try:
-            gemini_synth(key, text, Path(out))
-            return []
-        except Exception as e:
-            last = e
     raise RuntimeError(f'озвучка не удалась ({text[:60]!r}): {last}')
