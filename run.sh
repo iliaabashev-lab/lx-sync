@@ -6,6 +6,7 @@ pip install -q --disable-pip-version-check cryptography >/dev/null 2>&1
 if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ -f "$GITHUB_WORKSPACE/go" ]; then
   read -r A B C _ < "$GITHUB_WORKSPACE/go" || true
 fi
+[ "${A:-}" = "d" ] && A="" && B="" && C=""
 ARGS=""
 [ -n "${A:-}" ] && ARGS="$ARGS --posts $A"
 [ -n "${B:-}" ] && ARGS="$ARGS --reels $B"

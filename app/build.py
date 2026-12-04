@@ -74,7 +74,11 @@ class Builder:
         key = date.isoformat()
         if key not in plans:
             quota = self.quota_on(date)
-            plans[key] = scheduler.plan_day(quota['post'], quota['reel'], config.WINDOW_MSK, random.Random(f"{key}-{os.getenv('GITHUB_REPOSITORY', '')}"), first='post')
+            window = config.WINDOW_MSK
+            if date == msk_today():
+                now = msk_now()
+                window = (max(window[0], now.hour * 60 + now.minute + 45), window[1])
+            plans[key] = scheduler.plan_day(quota['post'], quota['reel'], window, random.Random(f"{key}-{os.getenv('GITHUB_REPOSITORY', '')}"), first='post')
             log(f'план на {key}: ' + ', '.join((f"{s['at'] // 60:02d}:{s['at'] % 60:02d} {s['kind']}" for s in plans[key])))
         border = (msk_today() - dt.timedelta(days=7)).isoformat()
         self.state.farm['plans'] = {k: v for k, v in plans.items() if k >= border}
@@ -141,6 +145,16 @@ class Builder:
         if gone:
             log(f'снято из Zernio: {len(gone)}')
             notify(f"Ферма роботов: сняты с публикации ({('пауза' if paused else 'сверх нормы')}):\n" + '\n'.join(gone))
+
+    def release_dry(self):
+        now = msk_now()
+        cur = (msk_today().isoformat(), now.hour * 60 + now.minute + config.SCHEDULE_LEAD_MIN)
+        for key, plan in self.state.farm.get('plans', {}).items():
+            for s in plan:
+                if s.get('post_id') == 'dry' and (key, s['at']) > cur:
+                    for k in ('post_id', 'title', 'topic_key', 'real_kind', 'format'):
+                        s.pop(k, None)
+                    s['status'] = 'pending'
 
     def zernio_ready(self) -> bool:
         try:
@@ -429,6 +443,8 @@ class Builder:
             self.zernio = Zernio()
         elif not a.local:
             log('ZERNIO_API_KEY не задан: пробный прогон, публикации собираются, но никуда не отправляются')
+        if self.zernio:
+            self.release_dry()
         if not manual or sync_only:
             self.enforce_quota(paused)
         self.check_previous()

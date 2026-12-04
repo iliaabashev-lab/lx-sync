@@ -3,6 +3,9 @@ name: sync
 on:
   schedule:
     - cron: "20 8 * * *"
+    - cron: "50 8 * * *"
+    - cron: "35 9 * * *"
+    - cron: "40 10 * * *"
   push:
     paths:
       - go
