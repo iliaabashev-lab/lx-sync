@@ -120,9 +120,9 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
         prof = np.convolve(prof, np.ones(3) / 3, mode='same')
         lo, hi = (int(0.2 * h), int(0.88 * h))
         z = prof[lo:hi]
-        best = None
+        cands = []
         if z.max() >= 6:
-            thr = max(6.0, float(z.max()) * 0.45)
+            thr = max(6.0, float(z.max()) * 0.3)
             y = 0
             while y < len(z):
                 if z[y] < thr:
@@ -133,13 +133,29 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
                     y1 += 1
                 run = (y1 - y + 1) / h
                 if 0.012 <= run <= 0.08:
-                    score = float(z[y:y1 + 1].sum())
-                    if not best or score > best[0]:
-                        best = (score, (2 * lo + y + y1 + 1) / 2 / h, run)
+                    cands.append((float(z[y:y1 + 1].sum()), (2 * lo + y + y1 + 1) / 2 / h, run))
                 y = y1 + 1
-        raw.append(((i + 0.5) / fps, best[1] if best else None))
+        raw.append(((i + 0.5) / fps, cands))
+    allc = [c for _, cs in raw for _, c, _ in cs]
+    frames = list(raw)
+
+    def freq(c):
+        return sum((1 for _, cs in frames if any((abs(x[1] - c) <= 0.015 for x in cs)))) / max(1, len(frames))
+    fcache = {}
+    for i, (t, cs) in enumerate(raw):
+        best = None
+        for sc, c, run in cs:
+            key = round(c, 3)
+            fcache.setdefault(key, freq(c))
+            if fcache[key] < 0.04:
+                continue
+            w = fcache[key] * sc ** 0.5
+            if not best or w > best[0]:
+                best = (w, c, run)
+        raw[i] = (t, best[1] if best else None)
         if best:
             heights.append(best[2])
+    log(f'кандидатов высоты подписей: {len(allc)}')
     track = []
     for i, (t, c) in enumerate(raw):
         near = [x[1] for x in raw[max(0, i - 1):i + 2] if x[1] is not None]
