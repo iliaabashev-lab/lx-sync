@@ -16,6 +16,10 @@ def apply_control(farm: dict, control: dict) -> dict:
         farm['plans'] = {k: v for k, v in (farm.get('plans') or {}).items() if has_real_posts(v)}
     if control.get('cancel'):
         farm['cancel'] = list(control['cancel'])
+    for date, kinds in (control.get('slot_at') or {}).items():
+        for s in (farm.get('plans') or {}).get(date, []):
+            if s['status'] == 'pending' and s['kind'] in kinds:
+                s['at'] = int(kinds[s['kind']])
     farm['move'] = control.get('move') or {}
     for key in ('paused', 'level'):
         if key in control:
