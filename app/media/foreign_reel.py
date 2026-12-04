@@ -26,7 +26,7 @@ def _clean_hook(hook: str, fallback: str) -> str:
     if not 2 <= len(words) <= 8 or antislop.scan(hook, 'caption').hard:
         hook = fallback
     return ' '.join(hook.split()[:8])
-REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\nТема блога: человекоподобные роботы, роботы-курьеры и робособаки. Если главный объект в кадре другой\n(мотоцикл, машина, дрон, манипулятор, человек), ответь real=false с причиной «не по теме».\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза"}}'
+REAL_CHECK = 'Проверь подлинность ролика для блога о реальной робототехнике. Ниже три кадра из ролика.\nКанал: {channel}\nЗаголовок: {title}\n\nОтветь, настоящая ли это съёмка того робота, о котором заявлено. Признаки подделки: человек в костюме робота,\nсгенерированное ИИ видео (плывущие детали, руки, текст), CGI или анимация, игрушка, монтаж чужих кадров.\nОтдельно: если в ролике знаменитый робот (Tesla Optimus, Figure, Atlas, Unitree H2 и подобные) в случайной\nобстановке (гараж, мастерская, улица, магазин), а канал не официальный канал компании и не известное издание,\nсчитай ролик подделкой, пока кадры явно не доказывают обратное.\nТема блога: человекоподобные роботы, роботы-курьеры и робособаки. Если главный объект в кадре другой\n(мотоцикл, машина, дрон, манипулятор, человек), ответь real=false с причиной «не по теме».\n\nЕщё найди вшитый в картинку текст субтитров или подписей (не логотип канала в углу): на каком участке высоты\nкадра он стоит хотя бы на одном кадре. subs = [верх, низ] в долях высоты кадра (0 = верхний край, 1 = нижний),\nс запасом; null, если такого текста нет.\n\nОтвет JSON: {{"real": true или false, "confidence": число 0..1, "reason": "одна фраза", "subs": [0.78, 0.92] или null}}'
 
 class Fake(RuntimeError):
     pass
@@ -47,6 +47,21 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     log(f'подлинность: {res}')
     if not res.get('real') or float(res.get('confidence', 0)) < 0.6:
         raise Fake(f"похоже на подделку: {res.get('reason', '')}")
+    return res
+
+def keep_rows(subs) -> tuple:
+    try:
+        top, bottom = sorted((min(1.0, max(0.0, float(x))) for x in subs[:2]))
+    except (TypeError, ValueError, IndexError):
+        return (0.0, 1.0)
+    top, bottom = (max(0.0, top - 0.03), min(1.0, bottom + 0.03))
+    if bottom - top < 0.02:
+        return (0.0, 1.0)
+    if top >= 1 - bottom and top >= 0.55:
+        return (0.0, top)
+    if 1 - bottom > top and 1 - bottom >= 0.55:
+        return (bottom, 1.0)
+    raise Fake('вшитые субтитры посередине кадра: убрать их без порчи картинки нельзя')
 
 def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
@@ -55,7 +70,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     if info['duration'] < config.REEL_MIN_SEC:
         raise RuntimeError('ролик короче минимума')
     dur = min(info['duration'], config.REEL_MAX_SEC)
-    verify_real(llm, video, src, dur, work)
+    rows = keep_rows(verify_real(llm, video, src, dur, work).get('subs'))
     segs, lang = ([], '')
     if info['audio']:
         audio = work / 'speech.mp3'
@@ -133,7 +148,13 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         events.append({'start': 0.15, 'end': 3.6, 'style': 'Hook', 'tags': '{\\fad(180,260)}', 'text': hook})
     ass = work / 'subs.ass'
     ass.write_text(ff.ass_doc(events), 'utf-8')
-    vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv') + f';[fv]{ff.subtitles_filter(ass)}[v]'
+    if rows != (0.0, 1.0):
+        y0, ch = (int(info['h'] * rows[0]) // 2 * 2, int(info['h'] * (rows[1] - rows[0])) // 2 * 2)
+        log(f'субтитры исходника срезаны: оставлена полоса {rows[0]:.2f}–{rows[1]:.2f} высоты')
+        vf = f'[0:v]crop=iw:{ch}:0:{y0}[c0];' + ff.frame_filter(info['w'], ch, 'c0', 'fv', fill=info['w'] / info['h'] <= 0.7)
+    else:
+        vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv')
+    vf += f';[fv]{ff.subtitles_filter(ass)}[v]'
     loud = 'loudnorm=I=-14:TP=-1.5:LRA=11'
     if speech:
         af = f'[1:a]{loud}[a]'

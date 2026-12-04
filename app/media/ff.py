@@ -39,8 +39,8 @@ def probe(path) -> dict:
         w, h = (h, w)
     return {'w': w, 'h': h, 'duration': dur, 'audio': a is not None}
 
-def frame_filter(src_w, src_h, inp='0:v', out='v') -> str:
-    if src_w and src_h and (src_w / src_h <= 0.7):
+def frame_filter(src_w, src_h, inp='0:v', out='v', fill=None) -> str:
+    if fill or (fill is None and src_w and src_h and (src_w / src_h <= 0.7)):
         return f'[{inp}]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},setsar=1,fps={FPS}[{out}]'
     return f'[{inp}]split[a_{out}][b_{out}];[a_{out}]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale={W}:{H},eq=brightness=-0.10:saturation=0.8[bg_{out}];[b_{out}]scale=1180:-2:flags=lanczos,crop={W}:ih,unsharp=5:5:0.4[fg_{out}];[bg_{out}][fg_{out}]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={FPS}[{out}]'
 
