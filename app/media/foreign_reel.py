@@ -63,6 +63,17 @@ def keep_rows(subs) -> tuple:
         return (bottom, 1.0)
     raise Fake('вшитые субтитры посередине кадра: убрать их без порчи картинки нельзя')
 
+def cover_style(subs, w, h, vertical) -> tuple:
+    top, bottom = sorted((min(1.0, max(0.0, float(x))) for x in subs[:2]))
+    if vertical:
+        k = max(ff.W / w, ff.H / h)
+        off = (h * k - ff.H) / 2
+        y, band = ((top + bottom) / 2 * h * k - off, (bottom - top) * h * k)
+    else:
+        fh = 1180 * h / w
+        y, band = ((ff.H - fh) / 2 + (top + bottom) / 2 * fh, (bottom - top) * fh)
+    return (int(y), int(min(140, max(96, band * 0.8))))
+
 def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     src = src or videos.download(video['url'], work)
@@ -70,7 +81,12 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     if info['duration'] < config.REEL_MIN_SEC:
         raise RuntimeError('ролик короче минимума')
     dur = min(info['duration'], config.REEL_MAX_SEC)
-    rows = keep_rows(verify_real(llm, video, src, dur, work).get('subs'))
+    real = verify_real(llm, video, src, dur, work)
+    cover = None
+    try:
+        rows = keep_rows(real.get('subs'))
+    except Fake:
+        rows, cover = ((0.0, 1.0), real['subs'])
     segs, lang = ([], '')
     if info['audio']:
         audio = work / 'speech.mp3'
@@ -135,15 +151,30 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
             fc = ';'.join(chains) + f';{mix}amix=inputs={len(placed)}:normalize=0:duration=longest,apad=whole_dur={dur:.2f}[vo]'
             voice_wav = work / 'voice.wav'
             ff.ffmpeg([*args, '-filter_complex', fc, '-map', '[vo]', '-t', f'{dur:.2f}', '-ac', '2', voice_wav])
+            subs = []
             for p in placed:
-                chunks = ff.wrap_chunks(p['text'])
+                chunks = ff.wrap_chunks(p['text'], 30 if cover else 44)
                 total = sum((len(c) for c in chunks))
                 t = p['start']
                 for c in chunks:
                     span = p['len'] * len(c) / total
-                    events.append({'start': t, 'end': t + span, 'style': 'Sub', 'text': c})
+                    subs.append({'start': t, 'end': t + span, 'style': 'Sub', 'text': c})
                     t += span
+            if cover and subs:
+                cy, fs = cover_style(cover, info['w'], info['h'], info['w'] / info['h'] <= 0.7)
+                log(f'вшитые подписи посередине: закрываем своими, y={cy}, шрифт {fs}')
+                subs[0]['start'] = 0
+                for a, b in zip(subs, subs[1:]):
+                    a['end'] = b['start']
+                subs[-1]['end'] = dur
+                for e in subs:
+                    e['tags'] = f'{{\\an5\\pos(540,{cy})\\fs{fs}\\bord8}}'
+            elif cover:
+                raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
+            events += subs
             inputs += ['-i', voice_wav]
+    if cover and (not speech):
+        raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
     if not speech:
         events.append({'start': 0.15, 'end': 3.6, 'style': 'Hook', 'tags': '{\\fad(180,260)}', 'text': hook})
     ass = work / 'subs.ass'
