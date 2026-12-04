@@ -45,8 +45,11 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     except Exception as e:
         raise Fake(f'проверка подлинности не прошла: {e}')
     log(f'подлинность: {res}')
-    owner = video.get('owner_pick') and 'тем' in str(res.get('reason', '')).lower()
-    if not owner and (not res.get('real') or float(res.get('confidence', 0)) < 0.6):
+    if isinstance(res, list):
+        res = (res or [{}])[0]
+    if video.get('owner_pick'):
+        return res
+    if not res.get('real') or float(res.get('confidence', 0)) < 0.6:
         raise Fake(f"похоже на подделку: {res.get('reason', '')}")
     return res
 
