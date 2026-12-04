@@ -455,7 +455,7 @@ class Builder:
     def preview(self, built, key):
         try:
             reel = Path(built['media'][0])
-            jpg = self.work / f'preview_{short_hash(key)}.jpg'
+            jpg = self.work / f'preview_{utcnow():%m%d%H%M}_{short_hash(key)}.jpg'
             d = max(1.0, ff.probe(reel)['duration'])
             ff.ffmpeg(['-i', reel, '-vf', f'fps={6 / d:.5f},scale=360:-2,tile=6x1', '-frames:v', '1', jpg])
             self.gh.upload_asset(self.gh.queue_release('v0'), jpg, jpg.name)

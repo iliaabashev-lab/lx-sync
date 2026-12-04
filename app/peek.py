@@ -1,0 +1,28 @@
+import os
+import time
+from pathlib import Path
+from .ghqueue import GitHub
+from .media import ff
+from .util import download, log
+from .zernio import Zernio
+
+def main():
+    pid = os.environ['PEEK_ID']
+    post = Zernio()._req('GET', f'/posts/{pid}').get('post', {})
+    items = post.get('mediaItems') or []
+    url = next((m.get('url') for m in items if m.get('url')), None)
+    log(f"пост {pid}: статус {post.get('status')}, файлов {len(items)}")
+    if not url:
+        log(f'в посте нет ссылки на видео: {list(post)[:20]}')
+        return
+    out = Path(os.getenv('RUNNER_TEMP', '.'))
+    reel = out / 'peek.mp4'
+    download(url, reel, max_mb=300)
+    d = max(1.0, ff.probe(reel)['duration'])
+    jpg = out / f'preview_{int(time.time())}_{pid[-6:]}.jpg'
+    ff.ffmpeg(['-i', reel, '-vf', f'fps={12 / d:.5f},scale=300:-2,tile=6x2', '-frames:v', '1', jpg])
+    gh = GitHub(os.getenv('GITHUB_REPOSITORY'), os.getenv('GITHUB_TOKEN'))
+    gh.upload_asset(gh.queue_release('v0'), jpg, jpg.name)
+    log(f'превью: {jpg.name}, {ff.probe(reel)}')
+if __name__ == '__main__':
+    main()
