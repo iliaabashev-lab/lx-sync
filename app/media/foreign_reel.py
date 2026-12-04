@@ -105,6 +105,81 @@ def measure_caption(src, dur, band, work: Path) -> list:
         log(f'замер подписей не удался: {str(e)[:120]}')
         return band
 
+def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
+    import numpy as np
+    from PIL import Image
+    folder = work / 'track'
+    folder.mkdir(exist_ok=True)
+    ff.ffmpeg(['-i', src, '-t', f'{dur:.2f}', '-vf', f'fps={fps},scale=540:-2,format=gray', str(folder / 't%04d.png')])
+    raw, heights = ([], [])
+    for i, f in enumerate(sorted(folder.glob('t*.png'))):
+        a = np.asarray(Image.open(f), dtype=np.int16)
+        h, d = (a.shape[0], max(2, a.shape[1] // 180))
+        br, dk = (a > 200, a < 80)
+        prof = (br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])).sum(axis=1).astype(float)
+        prof = np.convolve(prof, np.ones(3) / 3, mode='same')
+        lo, hi = (int(0.2 * h), int(0.88 * h))
+        z = prof[lo:hi]
+        best = None
+        if z.max() >= 6:
+            thr = max(6.0, float(z.max()) * 0.45)
+            y = 0
+            while y < len(z):
+                if z[y] < thr:
+                    y += 1
+                    continue
+                y1 = y
+                while y1 + 1 < len(z) and z[y1 + 1] >= thr * 0.6:
+                    y1 += 1
+                run = (y1 - y + 1) / h
+                if 0.012 <= run <= 0.08:
+                    score = float(z[y:y1 + 1].sum())
+                    if not best or score > best[0]:
+                        best = (score, (2 * lo + y + y1 + 1) / 2 / h, run)
+                y = y1 + 1
+        raw.append(((i + 0.5) / fps, best[1] if best else None))
+        if best:
+            heights.append(best[2])
+    track = []
+    for i, (t, c) in enumerate(raw):
+        near = [x[1] for x in raw[max(0, i - 1):i + 2] if x[1] is not None]
+        track.append((t, float(np.median(near)) if c is not None and len(near) >= 2 else c))
+    stable, cur = ([], None)
+    for i, (t, c) in enumerate(track):
+        if c is not None and (cur is None or abs(c - cur) > 0.025):
+            ahead = [x[1] for x in track[i + 1:i + 3] if x[1] is not None]
+            if cur is None or (len(ahead) == 2 and all((abs(x - c) <= 0.025 for x in ahead))):
+                cur = c
+        stable.append((t, cur if c is not None else None))
+    track = stable
+    found = sum((1 for _, c in track if c is not None))
+    log(f'подписи исходника найдены на {found} из {len(track)} кадров, высота букв {(np.median(heights) if heights else 0):.3f}')
+    return (track, float(np.median(heights)) if len(heights) >= 3 else None)
+
+def split_by_track(events: list, track: list, tol: float=0.025) -> list:
+    known = [(t, c) for t, c in track if c is not None]
+    if not known:
+        return []
+
+    def pos_at(t):
+        return min(known, key=lambda x: abs(x[0] - t))[1]
+    step = track[1][0] - track[0][0] if len(track) > 1 else 0.125
+    out = []
+    for e in events:
+        cur_s, cur_c = (e['start'], pos_at(e['start'] + 0.01))
+        for t, _ in track:
+            if not e['start'] < t < e['end']:
+                continue
+            c = pos_at(t)
+            if abs(c - cur_c) > tol:
+                cut = t - step / 2
+                if cut > cur_s + 0.05:
+                    out.append({**e, 'start': cur_s, 'end': cut, 'center': cur_c})
+                    cur_s = cut
+                cur_c = c
+        out.append({**e, 'start': cur_s, 'end': e['end'], 'center': cur_c})
+    return out
+
 def cover_style(subs, w, h, vertical) -> tuple:
     top, bottom = sorted((min(1.0, max(0.0, float(x))) for x in subs[:2]))
     if vertical:
@@ -114,7 +189,7 @@ def cover_style(subs, w, h, vertical) -> tuple:
     else:
         fh = 1180 * h / w
         y, band = ((ff.H - fh) / 2 + (top + bottom) / 2 * fh, (bottom - top) * fh)
-    return (int(y), int(min(120, max(44, band * 1.5))))
+    return (int(y), int(min(120, max(44, band * 1.55))))
 
 def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
@@ -214,15 +289,24 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                     subs.append({'start': t, 'end': t + span, 'style': 'Sub', 'text': c})
                     t += span
             if cover and subs:
-                log(f'вшитые подписи посередине: наши встают на их место, y={cy}, кегль {fs}')
                 subs[0]['start'] = 0
                 for a, b in zip(subs, subs[1:]):
                     a['end'] = b['start']
                 subs[-1]['end'] = dur
-                for e in subs:
+                track, cap_h = caption_track(src, dur, work)
+                hh = cap_h or cover[1] - cover[0]
+                pieces = split_by_track(subs, track) if cap_h else []
+                if not pieces:
+                    pieces = [{**e, 'center': (cover[0] + cover[1]) / 2} for e in subs]
+                vert = info['w'] / info['h'] <= 0.7
+                for e in pieces:
                     e['text'] = e['text'].upper()
+                    y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], info['w'], info['h'], vert)
                     k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
-                    e['tags'] = f'{{\\an5\\pos(540,{cy})\\fs{k}\\bord6\\q2}}'
+                    e['tags'] = f'{{\\an5\\pos(540,{y})\\fs{k}\\bord{max(6, k // 9)}\\blur2\\q2}}'
+                    e.pop('center', None)
+                log(f'вшитые подписи: наши идут за ними, кусков {len(pieces)}, высота букв {hh:.3f}')
+                subs = pieces
             elif cover:
                 raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
             events += subs
