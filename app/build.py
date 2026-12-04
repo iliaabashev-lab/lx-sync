@@ -174,6 +174,9 @@ class Builder:
                     for k in ('post_id', 'title', 'topic_key', 'real_kind', 'format'):
                         s.pop(k, None)
                     s['status'] = 'pending'
+                    if str(pid) in (self.state.farm.get('move') or {}):
+                        s['at'] = int(self.state.farm['move'][str(pid)])
+                        log(f"слот перенесён на {s['at'] // 60:02d}:{s['at'] % 60:02d}")
                     done.add(pid)
         self.state.farm['cancelled'] = sorted(done)[-50:]
 
