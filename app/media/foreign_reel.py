@@ -225,7 +225,7 @@ def split_by_track(events: list, track: list, tol: float=0.025) -> list:
     widths = getattr(caption_track, 'widths', {})
     for e in out:
         ws = [w for t, w in widths.items() if e['start'] - 0.1 <= t <= e['end'] + 0.1]
-        e['theirs_w'] = sorted(ws)[int(len(ws) * 0.8)] if ws else 0.0
+        e['theirs_w'] = sorted(ws)[int(len(ws) * 0.9)] if ws else 0.0
     return out
 
 def cover_style(subs, w, h, vertical) -> tuple:
@@ -358,7 +358,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                     y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], info['w'], info['h'], vert)
                     k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
                     bord = max(8, k // 6)
-                    need = e.pop('theirs_w', 0.0) * scale_w + 16
+                    need = e.pop('theirs_w', 0.0) * scale_w + 48
                     try:
                         ours = ImageFont.truetype(fpath, k).getlength(e['text']) + 2 * bord
                     except Exception:
