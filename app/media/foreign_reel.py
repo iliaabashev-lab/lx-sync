@@ -116,7 +116,8 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
         a = np.asarray(Image.open(f), dtype=np.int16)
         h, d = (a.shape[0], max(2, a.shape[1] // 180))
         br, dk = (a > 200, a < 80)
-        prof = (br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])).sum(axis=1).astype(float)
+        edge = br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])
+        prof = edge.sum(axis=1).astype(float)
         prof = np.convolve(prof, np.ones(3) / 3, mode='same')
         lo, hi = (int(0.2 * h), int(0.88 * h))
         z = prof[lo:hi]
@@ -133,28 +134,30 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
                     y1 += 1
                 run = (y1 - y + 1) / h
                 if 0.012 <= run <= 0.08:
-                    cands.append((float(z[y:y1 + 1].sum()), (2 * lo + y + y1 + 1) / 2 / h, run))
+                    wid = _word_width(edge[lo + y:lo + y1 + 1], d)
+                    cands.append((float(z[y:y1 + 1].sum()), (2 * lo + y + y1 + 1) / 2 / h, run, wid))
                 y = y1 + 1
         raw.append(((i + 0.5) / fps, cands))
-    allc = [c for _, cs in raw for _, c, _ in cs]
+    allc = [x[1] for _, cs in raw for x in cs]
     frames = list(raw)
 
     def freq(c):
         return sum((1 for _, cs in frames if any((abs(x[1] - c) <= 0.015 for x in cs)))) / max(1, len(frames))
-    fcache = {}
+    fcache, widths = ({}, {})
     for i, (t, cs) in enumerate(raw):
         best = None
-        for sc, c, run in cs:
+        for sc, c, run, wid in cs:
             key = round(c, 3)
             fcache.setdefault(key, freq(c))
             if fcache[key] < 0.04:
                 continue
             w = fcache[key] * sc ** 0.5
             if not best or w > best[0]:
-                best = (w, c, run)
+                best = (w, c, run, wid)
         raw[i] = (t, best[1] if best else None)
         if best:
             heights.append(best[2])
+            widths[round(t, 3)] = best[3]
     log(f'кандидатов высоты подписей: {len(allc)}')
     track = []
     for i, (t, c) in enumerate(raw):
@@ -170,7 +173,32 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
     track = stable
     found = sum((1 for _, c in track if c is not None))
     log(f'подписи исходника найдены на {found} из {len(track)} кадров, высота букв {(np.median(heights) if heights else 0):.3f}')
+    caption_track.widths = widths
     return (track, float(np.median(heights)) if len(heights) >= 3 else None)
+
+def _word_width(rows, d) -> float:
+    import numpy as np
+    act = rows.any(axis=0)
+    W = len(act)
+    xs = np.nonzero(act)[0]
+    if not len(xs):
+        return 0.0
+    gap = max(3, int(0.035 * W))
+    c = int(xs[np.argmin(np.abs(xs - W / 2))])
+    if abs(c - W / 2) > 0.15 * W:
+        return 0.0
+    l = r = c
+    while True:
+        nl = xs[(xs < l) & (xs >= l - gap)]
+        if not len(nl):
+            break
+        l = int(nl.min())
+    while True:
+        nr = xs[(xs > r) & (xs <= r + gap)]
+        if not len(nr):
+            break
+        r = int(nr.max())
+    return (r - l + 1 + 4 * d) / W
 
 def split_by_track(events: list, track: list, tol: float=0.025) -> list:
     known = [(t, c) for t, c in track if c is not None]
@@ -194,6 +222,10 @@ def split_by_track(events: list, track: list, tol: float=0.025) -> list:
                     cur_s = cut
                 cur_c = c
         out.append({**e, 'start': cur_s, 'end': e['end'], 'center': cur_c})
+    widths = getattr(caption_track, 'widths', {})
+    for e in out:
+        ws = [w for t, w in widths.items() if e['start'] - 0.1 <= t <= e['end'] + 0.1]
+        e['theirs_w'] = sorted(ws)[int(len(ws) * 0.8)] if ws else 0.0
     return out
 
 def cover_style(subs, w, h, vertical) -> tuple:
@@ -315,11 +347,26 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 if not pieces:
                     pieces = [{**e, 'center': (cover[0] + cover[1]) / 2} for e in subs]
                 vert = info['w'] / info['h'] <= 0.7
+                scale_w = max(ff.W / info['w'], ff.H / info['h']) * info['w'] if vert else 1180
+                try:
+                    from PIL import ImageFont
+                    fpath = str(ff.font('bold'))
+                except Exception:
+                    ImageFont, fpath = (None, None)
                 for e in pieces:
                     e['text'] = e['text'].upper()
                     y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], info['w'], info['h'], vert)
                     k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
-                    e['tags'] = f'{{\\an5\\pos(540,{y})\\fs{k}\\bord{max(6, k // 9)}\\blur2\\q2}}'
+                    bord = max(8, k // 6)
+                    need = e.pop('theirs_w', 0.0) * scale_w + 16
+                    try:
+                        ours = ImageFont.truetype(fpath, k).getlength(e['text']) + 2 * bord
+                    except Exception:
+                        ours = len(e['text']) * 0.62 * k + 2 * bord
+                    sx = min(220, max(100, int(100 * need / max(1.0, ours)) + 1))
+                    if sx * ours / 100 > 1060:
+                        sx = max(100, int(100 * 1060 / ours))
+                    e['tags'] = f'{{\\an5\\pos(540,{y})\\fs{k}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
                     e.pop('center', None)
                 log(f'вшитые подписи: наши идут за ними, кусков {len(pieces)}, высота букв {hh:.3f}')
                 subs = pieces
