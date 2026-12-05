@@ -9,6 +9,7 @@ fi
 [ "${A:-}" = "d" ] && A="" && B="" && C=""
 MOD=app.build
 [ "${A:-}" = "v" ] && MOD=app.voices && A="" && B="" && C=""
+[ "${A:-}" = "s" ] && MOD=app.srccheck && A="" && B="" && C=""
 [ "${A:-}" = "p" ] && MOD=app.peek && export PEEK_ID="${B:-}" && A="" && B="" && C=""
 ARGS=""
 [ -n "${A:-}" ] && ARGS="$ARGS --posts $A"
