@@ -427,7 +427,8 @@ class Builder:
             p = parse_asset_name(a['name'])
             if p and p[0] == 'raw':
                 raws.append((p[1], a))
-        if raws:
+        log(f'запас роликов с ПК в облаке: {len(raws)}, сегодня беру до {n}')
+        if raws and n > 0:
             ff.ensure_fonts()
         for _, a in sorted(raws, key=lambda x: x[0]):
             if self.made['reel'] >= n or not self.budget_ok():
@@ -516,7 +517,7 @@ class Builder:
             free_post, free_reel = (min(free_post, a.posts), min(free_reel, a.reels or 0))
         need_orig = min(a.originals or 0, free_reel) if manual else min(quota['original'], free_reel)
         need_foreign = free_reel - need_orig
-        self.consume_raw(10)
+        self.consume_raw(free_reel - need_orig)
         need_foreign = max(0, need_foreign - self.made['reel'])
         log(f'день {day}, норма {quota}, свободно постов {free_post}, Reels {free_reel} → собрать постов {free_post}, чужих Reels {need_foreign}, своих {need_orig}')
         if free_post + need_orig + need_foreign:
