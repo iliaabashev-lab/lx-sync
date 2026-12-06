@@ -56,8 +56,7 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     return res
 HANDLE = '@pro_robotoff'
 
-def handle_event(wm, info, dur) -> dict:
-    vert = info['w'] / info['h'] <= 0.7
+def handle_event(wm, info, dur, vert) -> dict:
     if wm:
         cy, hgt, cx, wid = wm
         if vert:
@@ -72,6 +71,8 @@ def handle_event(wm, info, dur) -> dict:
         fs = int(min(90, max(34, fs)))
         bord = max(6, fs // 6)
         sx = min(220, max(100, int(100 * need / max(1.0, len(HANDLE) * 0.55 * fs + 2 * bord))))
+        half = len(HANDLE) * 0.55 * fs * sx / 200 + bord
+        x = min(ff.W - 20 - half, max(20 + half, x))
         log(f'ник чужого канала сверху закрыт нашим: y={int(y)}, кегль {fs}')
         tags = f'{{\\an5\\pos({int(x)},{int(y)})\\fs{fs}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
     else:
@@ -128,53 +129,50 @@ def measure_caption(src, dur, band, work: Path) -> list:
         log(f'замер подписей не удался: {str(e)[:120]}')
         return band
 
-def find_watermark(frames: list):
+def find_static(frames: list) -> list:
     import numpy as np
     from PIL import Image
     if len(frames) < 8:
-        return None
-    per_row, cols = (None, None)
+        return []
+    sm = sq = None
     for f in frames:
-        a = np.asarray(Image.open(f), dtype=np.int16)
-        h, d = (a.shape[0], max(2, a.shape[1] // 180))
-        br, dk = (a > 190, a < 90)
-        edge = br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])
-        hit = edge.sum(axis=1) >= 4
-        per_row = hit.astype(float) if per_row is None else per_row + hit
-        cols = edge.astype(float) if cols is None else cols + edge
-    per_row /= len(frames)
-    h = len(per_row)
-    top = per_row[int(0.02 * h):int(0.3 * h)]
-    rows = np.nonzero(top >= 0.6)[0]
+        a = np.asarray(Image.open(f), dtype=np.float32)
+        sm = a.copy() if sm is None else sm + a
+        sq = a * a if sq is None else sq + a * a
+    n = len(frames)
+    M = sm / n
+    S = np.sqrt(np.maximum(0.0, sq / n - M * M))
+    W, d = (M.shape[1], max(2, M.shape[1] // 180))
+    grad = np.maximum(np.abs(M[:, d:-d] - M[:, :-2 * d]), np.abs(M[:, d:-d] - M[:, 2 * d:]))
+    F = (S[:, d:-d] < 14) & (M[:, d:-d] > 170) & (grad > 35)
+    h = F.shape[0]
+    rows = np.nonzero(F.sum(axis=1) >= 3)[0]
     if not len(rows):
-        return None
-    runs, start = ([], rows[0])
+        return []
+    groups, start = ([], rows[0])
     for a, b in zip(rows, rows[1:]):
-        if b - a > 2:
-            runs.append((start, a))
+        if b - a > max(2, int(0.015 * h)):
+            groups.append((start, a))
             start = b
-    runs.append((start, rows[-1]))
-    y0, y1 = max(runs, key=lambda r: r[1] - r[0])
-    if not 0.008 <= (y1 - y0 + 1) / h <= 0.07:
-        return None
-    y0 += int(0.02 * h)
-    y1 += int(0.02 * h)
-    on = np.nonzero(cols[y0:y1 + 1].max(axis=0) >= 0.6 * len(frames))[0]
-    if not len(on):
-        return None
-    gap = max(3, int(0.04 * cols.shape[1]))
-    groups, g = ([], [on[0]])
-    for a, b in zip(on, on[1:]):
-        if b - a > gap:
-            groups.append(g)
-            g = []
-        g.append(b)
-    groups.append(g)
-    xs = np.array(max(groups, key=len))
-    W = cols.shape[1]
-    if (xs.max() - xs.min()) / cols.shape[1] > 0.75:
-        return None
-    return ((y0 + y1 + 1) / 2 / h, (y1 - y0 + 1) / h, (xs.min() + xs.max()) / 2 / W, (xs.max() - xs.min() + 8) / W)
+    groups.append((start, rows[-1]))
+    out = []
+    for y0, y1 in groups:
+        hh = (y1 - y0 + 1) / h
+        on = np.nonzero(F[y0:y1 + 1].any(axis=0))[0]
+        if not 0.006 <= hh <= 0.2 or len(on) < 4:
+            continue
+        letters = 1 + int(np.sum(np.diff(on) > 1))
+        span = (on.max() - on.min() + 1) / W
+        if letters < 5 or not 0.05 <= span <= 0.95:
+            continue
+        out.append(((y0 + y1 + 1) / 2 / h, hh, (on.min() + on.max() + 1 + 2 * d) / 2 / W, span + 0.015))
+    return out
+
+def pick_watermark(static: list):
+    for b in static:
+        if 0.02 <= b[0] <= 0.3 and b[1] <= 0.05 and (0.15 <= b[3] <= 0.6):
+            return b
+    return None
 
 def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
     import numpy as np
@@ -182,7 +180,8 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
     folder = work / 'track'
     folder.mkdir(exist_ok=True)
     ff.ffmpeg(['-i', src, '-t', f'{dur:.2f}', '-vf', f'fps={fps},scale=540:-2,format=gray', str(folder / 't%04d.png')])
-    wm = caption_track.watermark = find_watermark(sorted(folder.glob('t*.png')))
+    static = caption_track.static = find_static(sorted(folder.glob('t*.png')))
+    caption_track.watermark = pick_watermark(static)
     raw, heights = ([], [])
     for i, f in enumerate(sorted(folder.glob('t*.png'))):
         a = np.asarray(Image.open(f), dtype=np.int16)
@@ -191,8 +190,8 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
         edge = br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])
         prof = edge.sum(axis=1).astype(float)
         prof = np.convolve(prof, np.ones(3) / 3, mode='same')
-        if wm:
-            prof[max(0, int((wm[0] - wm[1] / 2 - 0.01) * h)):int((wm[0] + wm[1] / 2 + 0.01) * h) + 1] = 0
+        for b in static:
+            prof[max(0, int((b[0] - b[1] / 2 - 0.01) * h)):int((b[0] + b[1] / 2 + 0.01) * h) + 1] = 0
         lo, hi = (int(0.08 * h), int(0.93 * h))
         z = prof[lo:hi]
         cands = []
@@ -325,6 +324,18 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     check = verify_real(llm, video, src, dur, work)
     cover, rows = (None, (0.0, 1.0))
     pre_track, pre_h = caption_track(src, dur, work)
+    wm, static = (caption_track.watermark, caption_track.static)
+    for b in static:
+        if b is wm:
+            continue
+        try:
+            k0, k1 = keep_rows([b[0] - b[1] / 2, b[0] + b[1] / 2])
+        except Fake:
+            raise Fake(f'постоянная чужая надпись посередине кадра (y={b[0]:.2f}, высота {b[1]:.2f}): закрыть её нельзя')
+        rows = (max(rows[0], k0), min(rows[1], k1))
+    if rows[1] - rows[0] < 0.75:
+        raise Fake('постоянные чужие надписи и сверху, и снизу: срез съест больше четверти кадра')
+    log(f"постоянные чужие надписи: {len(static)}, ник канала {('есть' if wm else 'нет')}, оставлена полоса {rows[0]:.2f}–{rows[1]:.2f}")
     segs, lang = ([], '')
     if info['audio']:
         audio = work / 'speech.mp3'
@@ -343,16 +354,35 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         cs = sorted((c for _, c in pre_track if c is not None))
         band = [cs[len(cs) // 2] - pre_h / 2, cs[len(cs) // 2] + pre_h / 2]
     if band:
+        mid = (float(band[0]) + float(band[1])) / 2
+        if not rows[0] < mid < rows[1] or any((abs(mid - b[0]) <= b[1] / 2 + 0.02 for b in static)):
+            band = None
+    if band:
         if speech:
             cover = measure_caption(src, dur, band, work)
         else:
-            rows = keep_rows(band)
+            k0, k1 = keep_rows(band)
+            rows = (max(rows[0], k0), min(rows[1], k1))
+            if rows[1] - rows[0] < 0.75:
+                raise Fake('чужие надписи и сверху, и снизу: срез съест больше четверти кадра')
+    vert = info['w'] / info['h'] <= 0.7
+    vinfo = info
+    if rows != (0.0, 1.0):
+        span = rows[1] - rows[0]
+
+        def rm(c):
+            return (c - rows[0]) / span
+        pre_track = [(t, rm(c) if c is not None and rows[0] < c < rows[1] else None) for t, c in pre_track]
+        pre_h = pre_h / span if pre_h else pre_h
+        cover = [rm(cover[0]), rm(cover[1])] if cover else None
+        wm = (rm(wm[0]), wm[1] / span, wm[2], wm[3]) if wm else None
+        vinfo = {**info, 'h': info['h'] * span}
     transcript = ' '.join((s['text'] for s in segs))[:1500] if segs else 'нет'
     pack = llm.chat(prompts.VOICE, prompts.REEL_PACKAGE.format(channel=video['channel'], title=video['title'], description=video['description'][:500], transcript=transcript, style=antislop.STYLE_RULES), temperature=0.8)
     facts = f"{video['channel']}\n{video['title']}\n{video['description']}\n{transcript}"
     caption, _ = antislop.polish(llm, str(pack.get('caption', '')), 'caption', facts, (150, 600), gate=config.SLOP_GATE)
     hook = _clean_hook(str(pack.get('hook', '')), 'Свежий тест робота')
-    events = [{'start': 0, 'end': dur, 'style': 'Credit', 'text': f"видео: {video['channel']}"[:60]}, handle_event(getattr(caption_track, 'watermark', None), info, dur)]
+    events = [{'start': 0, 'end': dur, 'style': 'Credit', 'text': f"видео: {video['channel']}"[:60]}, handle_event(wm, vinfo, dur, vert)]
     inputs = ['-i', src]
     voice_wav = None
     if speech:
@@ -407,7 +437,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 log(f'контроль озвучки не прошёл: {str(e)[:120]}')
             subs = []
             if cover:
-                cy, fs = cover_style(cover, info['w'], info['h'], info['w'] / info['h'] <= 0.7)
+                cy, fs = cover_style(cover, vinfo['w'], vinfo['h'], vert)
                 cover_chars = max(6, int(1000 / (0.66 * fs)))
             for p in placed:
                 chunks = ff.wrap_chunks(p['text'], cover_chars if cover else 44)
@@ -427,8 +457,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 pieces = split_by_track(subs, track) if cap_h else []
                 if not pieces:
                     pieces = [{**e, 'center': (cover[0] + cover[1]) / 2} for e in subs]
-                vert = info['w'] / info['h'] <= 0.7
-                scale_w = max(ff.W / info['w'], ff.H / info['h']) * info['w'] if vert else 1180
+                scale_w = max(ff.W / vinfo['w'], ff.H / vinfo['h']) * vinfo['w'] if vert else 1180
                 try:
                     from PIL import ImageFont
                     fpath = str(ff.font('bold'))
@@ -436,7 +465,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                     ImageFont, fpath = (None, None)
                 for e in pieces:
                     e['text'] = e['text'].upper()
-                    y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], info['w'], info['h'], vert)
+                    y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], vinfo['w'], vinfo['h'], vert)
                     k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
                     bord = max(8, k // 6)
                     need = e.pop('theirs_w', 0.0) * scale_w + 48
