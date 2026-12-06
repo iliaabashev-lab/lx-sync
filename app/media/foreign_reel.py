@@ -177,7 +177,7 @@ def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
         res = parse_json(llm._gemini(parts, json_mode=True, temperature=0.2))
         if isinstance(res, list):
             res = {'items': res}
-        ru = {int(x['i']): str(x.get('ru', '')).strip() for x in res.get('items', []) if 'i' in x}
+        ru = {int(x['i']): str(x.get('ru', '')).strip() for x in res.get('items', []) if 'i' in x and str(x.get('ru', '')).strip().lower() != str(x.get('text', '')).strip().lower()}
     except Exception as e:
         log(f'чтение их подписей не удалось: {str(e)[:120]}')
         return []
@@ -288,6 +288,18 @@ def pick_watermark(static: list):
         if 0.02 <= b[0] <= 0.3 and b[1] <= 0.05 and (0.15 <= b[3] <= 0.6):
             return b
     return None
+
+def trailing_black(work: Path, n: int, fps: int=8) -> float:
+    import numpy as np
+    from PIL import Image
+    frames = sorted((work / 'track').glob('t*.png'))[:n]
+    k = 0
+    for f in reversed(frames):
+        a = np.asarray(Image.open(f), dtype=np.uint8)
+        if (a > 40).mean() > 0.06:
+            break
+        k += 1
+    return k / fps
 
 def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
     import numpy as np
@@ -439,6 +451,11 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     check = verify_real(llm, video, src, dur, work)
     cover, rows, ocr_subs = (None, (0.0, 1.0), [])
     pre_track, pre_h = caption_track(src, dur, work)
+    tail = trailing_black(work, len(pre_track))
+    if tail >= 1.0 and dur - tail >= config.REEL_MIN_SEC:
+        dur -= tail - 0.3
+        pre_track = [(t, c) for t, c in pre_track if t < dur]
+        log(f'чёрная заставка в конце срезана: {tail:.1f} с')
     wm, static = (caption_track.watermark, caption_track.static)
     for b in static:
         if b is wm:
