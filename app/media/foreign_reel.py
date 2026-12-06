@@ -105,6 +105,75 @@ def handle_event(wm, info, dur, vert) -> dict:
     else:
         tags = '{\\an8\\pos(540,150)\\fs52\\bord6\\blur2\\q2}'
     return {'start': 0, 'end': dur, 'style': 'Sub', 'text': HANDLE, 'tags': tags}
+OCR_PROMPT = 'На картинках пронумерованные полоски из кадров одного ролика про роботов: на каждой строка\nвшитых субтитров (номер слева). Прочитай текст каждой полоски и переведи на русский в контексте всего ролика.\nПеревод не длиннее оригинала, разговорный, без пояснений. Пустая полоска или не текст → "".\nОтвет JSON: {"items": [{"i": номер, "text": "оригинал", "ru": "перевод"}]}'
+
+def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
+    import base64
+    import numpy as np
+    from PIL import Image, ImageDraw
+    frames = sorted((work / 'track').glob('t*.png'))
+    segs, prev = ([], None)
+    for i, (f, (t, c)) in enumerate(zip(frames, track)):
+        if c is None:
+            prev = None
+            continue
+        a = np.asarray(Image.open(f), dtype=np.int16)
+        h = a.shape[0]
+        y0, y1 = (max(0, int((c - hh) * h)), min(h, int((c + hh) * h) + 1))
+        band = a[y0:y1]
+        mask = np.abs(band[:, 2:] - band[:, :-2]) > 40
+        sig = mask[:, :mask.shape[1] // 4 * 4].reshape(mask.shape[0], -1, 4).any(axis=2)
+        new = prev is None or abs(c - prev[0]) > 0.02 or sig.shape != prev[1].shape
+        if not new:
+            inter, union = ((sig & prev[1]).sum(), (sig | prev[1]).sum())
+            new = union > 0 and inter / union < 0.45
+        if new:
+            segs.append({'start': i / fps, 'end': (i + 1) / fps, 'frame': f, 'rows': (y0, y1)})
+        else:
+            segs[-1].update(end=(i + 1) / fps, frame=f, rows=(y0, y1))
+        prev = (c, sig)
+    segs = [s for s in segs if s['end'] - s['start'] >= 0.2]
+    if not segs or len(segs) > 240:
+        log(f'подписи без речи: кусков {len(segs)}, читать не берусь')
+        return []
+    parts = []
+    for k in range(0, len(segs), 16):
+        strips = []
+        for j, s in enumerate(segs[k:k + 16], start=k):
+            im = Image.open(s['frame']).convert('L').crop((0, s['rows'][0], 540, s['rows'][1]))
+            canvas = Image.new('L', (600, im.height + 8), 255)
+            canvas.paste(im, (60, 4))
+            ImageDraw.Draw(canvas).text((4, canvas.height // 2 - 6), str(j), fill=0)
+            strips.append(canvas)
+        sheet = Image.new('L', (600, sum((x.height for x in strips))), 255)
+        y = 0
+        for x in strips:
+            sheet.paste(x, (0, y))
+            y += x.height
+        f = work / f'ocr{k}.png'
+        sheet.save(f)
+        parts.append({'inline_data': {'mime_type': 'image/png', 'data': base64.b64encode(f.read_bytes()).decode()}})
+    parts.append({'text': OCR_PROMPT})
+    try:
+        from ..llm import parse_json
+        res = parse_json(llm._gemini(parts, json_mode=True, temperature=0.2))
+        if isinstance(res, list):
+            res = {'items': res}
+        ru = {int(x['i']): str(x.get('ru', '')).strip() for x in res.get('items', []) if 'i' in x}
+    except Exception as e:
+        log(f'чтение их подписей не удалось: {str(e)[:120]}')
+        return []
+    out = []
+    for j, s in enumerate(segs):
+        text = ru.get(j, '')
+        if not text:
+            continue
+        if out and out[-1]['text'] == text and (s['start'] - out[-1]['end'] < 0.3):
+            out[-1]['end'] = s['end']
+        else:
+            out.append({'start': s['start'], 'end': s['end'], 'style': 'Sub', 'text': text})
+    log(f'их подписи без речи прочитаны: кусков {len(segs)}, наших фраз {len(out)}: ' + ' | '.join((e['text'] for e in out[:8])))
+    return out
 
 def keep_rows(subs) -> tuple:
     try:
@@ -349,7 +418,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         raise Fake(f"качество ниже 1080p ({info['w']}×{info['h']})")
     dur = min(info['duration'], config.REEL_MAX_SEC)
     check = verify_real(llm, video, src, dur, work)
-    cover, rows = (None, (0.0, 1.0))
+    cover, rows, ocr_subs = (None, (0.0, 1.0), [])
     pre_track, pre_h = caption_track(src, dur, work)
     wm, static = (caption_track.watermark, caption_track.static)
     for b in static:
@@ -388,10 +457,16 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         if speech:
             cover = measure_caption(src, dur, band, work)
         else:
-            k0, k1 = keep_rows(band)
-            rows = (max(rows[0], k0), min(rows[1], k1))
-            if rows[1] - rows[0] < 0.75:
-                raise Fake('чужие надписи и сверху, и снизу: срез съест больше четверти кадра')
+            try:
+                k0, k1 = keep_rows(band)
+                rows = (max(rows[0], k0), min(rows[1], k1))
+                if rows[1] - rows[0] < 0.75:
+                    raise Fake('чужие надписи и сверху, и снизу: срез съест больше четверти кадра')
+            except Fake:
+                cover = measure_caption(src, dur, band, work)
+                ocr_subs = read_captions(llm, work, pre_track, pre_h or cover[1] - cover[0])
+                if not ocr_subs:
+                    raise Fake('вшитые подписи посередине кадра: прочитать их не удалось')
     vert = info['w'] / info['h'] <= 0.7
     vinfo = info
     if rows != (0.0, 1.0):
@@ -412,6 +487,36 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     events = [{'start': 0, 'end': dur, 'style': 'Credit', 'text': f"видео: {video['channel']}"[:60]}, handle_event(wm, vinfo, dur, vert)]
     inputs = ['-i', src]
     voice_wav = None
+
+    def place(subs):
+        track, cap_h = (pre_track, pre_h)
+        hh = cap_h or cover[1] - cover[0]
+        pieces = split_by_track(subs, track) if cap_h else []
+        if not pieces:
+            pieces = [{**e, 'center': (cover[0] + cover[1]) / 2} for e in subs]
+        scale_w = max(ff.W / vinfo['w'], ff.H / vinfo['h']) * vinfo['w'] if vert else 1180
+        try:
+            from PIL import ImageFont
+            fpath = str(ff.font('bold'))
+        except Exception:
+            ImageFont, fpath = (None, None)
+        for e in pieces:
+            e['text'] = e['text'].upper()
+            y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], vinfo['w'], vinfo['h'], vert)
+            k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
+            bord = max(8, k // 6)
+            need = e.pop('theirs_w', 0.0) * scale_w + 48
+            try:
+                ours = ImageFont.truetype(fpath, k).getlength(e['text']) + 2 * bord
+            except Exception:
+                ours = len(e['text']) * 0.62 * k + 2 * bord
+            sx = min(220, max(100, int(100 * need / max(1.0, ours)) + 1))
+            if sx * ours / 100 > 1060:
+                sx = max(100, int(100 * 1060 / ours))
+            e['tags'] = f'{{\\an5\\pos(540,{y})\\fs{k}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
+            e.pop('center', None)
+        log(f'вшитые подписи: наши идут за ними, кусков {len(pieces)}, высота букв {hh:.3f}')
+        return pieces
     if speech:
         lines = _merge_segments(segs, dur)
         items = '\n'.join((f"{i}. [лимит {max(12, int((l['end'] - l['start']) * CHARS_PER_SEC))} знаков] {l['text']}" for i, l in enumerate(lines)))
@@ -479,41 +584,18 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 for a, b in zip(subs, subs[1:]):
                     a['end'] = b['start']
                 subs[-1]['end'] = dur
-                track, cap_h = (pre_track, pre_h)
-                hh = cap_h or cover[1] - cover[0]
-                pieces = split_by_track(subs, track) if cap_h else []
-                if not pieces:
-                    pieces = [{**e, 'center': (cover[0] + cover[1]) / 2} for e in subs]
-                scale_w = max(ff.W / vinfo['w'], ff.H / vinfo['h']) * vinfo['w'] if vert else 1180
-                try:
-                    from PIL import ImageFont
-                    fpath = str(ff.font('bold'))
-                except Exception:
-                    ImageFont, fpath = (None, None)
-                for e in pieces:
-                    e['text'] = e['text'].upper()
-                    y, fs = cover_style([e['center'] - hh / 2, e['center'] + hh / 2], vinfo['w'], vinfo['h'], vert)
-                    k = min(fs, int(1000 / (0.66 * max(1, len(e['text'])))))
-                    bord = max(8, k // 6)
-                    need = e.pop('theirs_w', 0.0) * scale_w + 48
-                    try:
-                        ours = ImageFont.truetype(fpath, k).getlength(e['text']) + 2 * bord
-                    except Exception:
-                        ours = len(e['text']) * 0.62 * k + 2 * bord
-                    sx = min(220, max(100, int(100 * need / max(1.0, ours)) + 1))
-                    if sx * ours / 100 > 1060:
-                        sx = max(100, int(100 * 1060 / ours))
-                    e['tags'] = f'{{\\an5\\pos(540,{y})\\fs{k}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
-                    e.pop('center', None)
-                log(f'вшитые подписи: наши идут за ними, кусков {len(pieces)}, высота букв {hh:.3f}')
-                subs = pieces
+                subs = place(subs)
             elif cover:
                 raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
             events += subs
             inputs += ['-i', voice_wav]
     if cover and (not speech):
-        raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
-    if not speech:
+        if not ocr_subs:
+            raise Fake('вшитые подписи посередине кадра, а речи для своих субтитров нет')
+        for e in ocr_subs:
+            e['end'] = min(e['end'], dur)
+        events += place([e for e in ocr_subs if e['start'] < dur - 0.2])
+    elif not speech:
         events.append({'start': 0.15, 'end': 3.6, 'style': 'Hook', 'tags': '{\\fad(180,260)}', 'text': hook})
     ass = work / 'subs.ass'
     ass.write_text(ff.ass_doc(events), 'utf-8')
