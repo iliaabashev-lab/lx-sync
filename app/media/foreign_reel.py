@@ -198,6 +198,8 @@ def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
             out[-1]['full_w'] = max(out[-1]['full_w'], s['full_w'])
         else:
             out.append({'start': s['start'], 'end': s['end'], 'style': 'Sub', 'text': text, 'full_w': s['full_w']})
+    for k, e in enumerate(out):
+        e['start'] = max(out[k - 1]['end'] if k else 0.0, e['start'] - 0.8)
     log(f'их подписи без речи прочитаны: кусков {len(segs)}, наших фраз {len(out)}: ' + ' | '.join((e['text'] for e in out[:8])))
     return out
 
