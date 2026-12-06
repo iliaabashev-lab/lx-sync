@@ -54,6 +54,29 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     if not res.get('real') or float(res.get('confidence', 0)) < 0.6:
         raise Fake(f"похоже на подделку: {res.get('reason', '')}")
     return res
+HANDLE = '@pro_robotoff'
+
+def handle_event(wm, info, dur) -> dict:
+    vert = info['w'] / info['h'] <= 0.7
+    if wm:
+        cy, hgt, cx, wid = wm
+        if vert:
+            k = max(ff.W / info['w'], ff.H / info['h'])
+            y = cy * info['h'] * k - (info['h'] * k - ff.H) / 2
+            x = cx * info['w'] * k - (info['w'] * k - ff.W) / 2
+            need, fs = (wid * info['w'] * k + 24, hgt * info['h'] * k * 1.55)
+        else:
+            fh = 1180 * info['h'] / info['w']
+            y, x = ((ff.H - fh) / 2 + cy * fh, (ff.W - 1180) / 2 + cx * 1180)
+            need, fs = (wid * 1180 + 24, hgt * fh * 1.55)
+        fs = int(min(90, max(34, fs)))
+        bord = max(6, fs // 6)
+        sx = min(220, max(100, int(100 * need / max(1.0, len(HANDLE) * 0.55 * fs + 2 * bord))))
+        log(f'ник чужого канала сверху закрыт нашим: y={int(y)}, кегль {fs}')
+        tags = f'{{\\an5\\pos({int(x)},{int(y)})\\fs{fs}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
+    else:
+        tags = '{\\an8\\pos(540,150)\\fs52\\bord6\\blur2\\q2}'
+    return {'start': 0, 'end': dur, 'style': 'Sub', 'text': HANDLE, 'tags': tags}
 
 def keep_rows(subs) -> tuple:
     try:
@@ -105,12 +128,61 @@ def measure_caption(src, dur, band, work: Path) -> list:
         log(f'замер подписей не удался: {str(e)[:120]}')
         return band
 
+def find_watermark(frames: list):
+    import numpy as np
+    from PIL import Image
+    if len(frames) < 8:
+        return None
+    per_row, cols = (None, None)
+    for f in frames:
+        a = np.asarray(Image.open(f), dtype=np.int16)
+        h, d = (a.shape[0], max(2, a.shape[1] // 180))
+        br, dk = (a > 190, a < 90)
+        edge = br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])
+        hit = edge.sum(axis=1) >= 4
+        per_row = hit.astype(float) if per_row is None else per_row + hit
+        cols = edge.astype(float) if cols is None else cols + edge
+    per_row /= len(frames)
+    h = len(per_row)
+    top = per_row[int(0.02 * h):int(0.3 * h)]
+    rows = np.nonzero(top >= 0.6)[0]
+    if not len(rows):
+        return None
+    runs, start = ([], rows[0])
+    for a, b in zip(rows, rows[1:]):
+        if b - a > 2:
+            runs.append((start, a))
+            start = b
+    runs.append((start, rows[-1]))
+    y0, y1 = max(runs, key=lambda r: r[1] - r[0])
+    if not 0.008 <= (y1 - y0 + 1) / h <= 0.07:
+        return None
+    y0 += int(0.02 * h)
+    y1 += int(0.02 * h)
+    on = np.nonzero(cols[y0:y1 + 1].max(axis=0) >= 0.6 * len(frames))[0]
+    if not len(on):
+        return None
+    gap = max(3, int(0.04 * cols.shape[1]))
+    groups, g = ([], [on[0]])
+    for a, b in zip(on, on[1:]):
+        if b - a > gap:
+            groups.append(g)
+            g = []
+        g.append(b)
+    groups.append(g)
+    xs = np.array(max(groups, key=len))
+    W = cols.shape[1]
+    if (xs.max() - xs.min()) / cols.shape[1] > 0.75:
+        return None
+    return ((y0 + y1 + 1) / 2 / h, (y1 - y0 + 1) / h, (xs.min() + xs.max()) / 2 / W, (xs.max() - xs.min() + 8) / W)
+
 def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
     import numpy as np
     from PIL import Image
     folder = work / 'track'
     folder.mkdir(exist_ok=True)
     ff.ffmpeg(['-i', src, '-t', f'{dur:.2f}', '-vf', f'fps={fps},scale=540:-2,format=gray', str(folder / 't%04d.png')])
+    wm = caption_track.watermark = find_watermark(sorted(folder.glob('t*.png')))
     raw, heights = ([], [])
     for i, f in enumerate(sorted(folder.glob('t*.png'))):
         a = np.asarray(Image.open(f), dtype=np.int16)
@@ -119,7 +191,9 @@ def caption_track(src, dur, work: Path, fps: int=8) -> tuple:
         edge = br[:, d:-d] & (dk[:, :-2 * d] | dk[:, 2 * d:])
         prof = edge.sum(axis=1).astype(float)
         prof = np.convolve(prof, np.ones(3) / 3, mode='same')
-        lo, hi = (int(0.2 * h), int(0.88 * h))
+        if wm:
+            prof[max(0, int((wm[0] - wm[1] / 2 - 0.01) * h)):int((wm[0] + wm[1] / 2 + 0.01) * h) + 1] = 0
+        lo, hi = (int(0.08 * h), int(0.93 * h))
         z = prof[lo:hi]
         cands = []
         if z.max() >= 6:
@@ -249,11 +323,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         raise Fake(f"качество ниже 1080p ({info['w']}×{info['h']})")
     dur = min(info['duration'], config.REEL_MAX_SEC)
     check = verify_real(llm, video, src, dur, work)
-    cover = None
-    try:
-        rows = keep_rows(check.get('subs'))
-    except Fake:
-        rows, cover = ((0.0, 1.0), measure_caption(src, dur, check['subs'], work))
+    cover, rows = (None, (0.0, 1.0))
+    pre_track, pre_h = caption_track(src, dur, work)
     segs, lang = ([], '')
     if info['audio']:
         audio = work / 'speech.mp3'
@@ -266,12 +337,22 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     reliable = lang[:2] in ('en', 'zh', 'ja', 'ko', 'de', 'fr', 'es', 'it', 'pt', 'uk', 'pl', 'tr')
     speech = words >= 8 and coverage >= 0.2 and reliable
     log(f"речь: {speech} (язык {lang or '—'}, слов {words}, покрытие {coverage:.0%})")
+    found = sum((1 for _, c in pre_track if c is not None)) / max(1, len(pre_track))
+    band = check.get('subs')
+    if not band and pre_h and (found >= 0.5):
+        cs = sorted((c for _, c in pre_track if c is not None))
+        band = [cs[len(cs) // 2] - pre_h / 2, cs[len(cs) // 2] + pre_h / 2]
+    if band:
+        if speech:
+            cover = measure_caption(src, dur, band, work)
+        else:
+            rows = keep_rows(band)
     transcript = ' '.join((s['text'] for s in segs))[:1500] if segs else 'нет'
     pack = llm.chat(prompts.VOICE, prompts.REEL_PACKAGE.format(channel=video['channel'], title=video['title'], description=video['description'][:500], transcript=transcript, style=antislop.STYLE_RULES), temperature=0.8)
     facts = f"{video['channel']}\n{video['title']}\n{video['description']}\n{transcript}"
     caption, _ = antislop.polish(llm, str(pack.get('caption', '')), 'caption', facts, (150, 600), gate=config.SLOP_GATE)
     hook = _clean_hook(str(pack.get('hook', '')), 'Свежий тест робота')
-    events = [{'start': 0, 'end': dur, 'style': 'Credit', 'text': f"видео: {video['channel']}"[:60]}]
+    events = [{'start': 0, 'end': dur, 'style': 'Credit', 'text': f"видео: {video['channel']}"[:60]}, handle_event(getattr(caption_track, 'watermark', None), info, dur)]
     inputs = ['-i', src]
     voice_wav = None
     if speech:
@@ -341,7 +422,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
                 for a, b in zip(subs, subs[1:]):
                     a['end'] = b['start']
                 subs[-1]['end'] = dur
-                track, cap_h = caption_track(src, dur, work)
+                track, cap_h = (pre_track, pre_h)
                 hh = cap_h or cover[1] - cover[0]
                 pieces = split_by_track(subs, track) if cap_h else []
                 if not pieces:
@@ -394,7 +475,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         inputs += ['-i', tune]
         fade = f'afade=t=in:d=1,afade=t=out:st={max(0.0, dur - 2):.2f}:d=2'
     if speech:
-        af = f'[1:a]{loud}[vo];[{mi}:a]loudnorm=I=-29:TP=-8,{fade}[mu];[vo][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[1:a]{loud}[a]'
+        vloud = loud + ',agate=threshold=0.02:ratio=20:attack=3:release=180:range=0.002'
+        af = f'[1:a]{vloud}[vo];[{mi}:a]loudnorm=I=-29:TP=-8,{fade}[mu];[vo][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[1:a]{vloud}[a]'
     elif info['audio']:
         af = f'[0:a]aresample=48000,loudnorm=I=-16:TP=-2[or];[{mi}:a]loudnorm=I=-24:TP=-6,{fade}[mu];[or][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[0:a]aresample=48000,{loud}[a]'
     elif tune:
