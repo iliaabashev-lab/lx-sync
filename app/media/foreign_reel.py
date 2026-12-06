@@ -31,6 +31,27 @@ FUN_MODE = 'Это развлекательный ролик: монтаж, ко
 
 class Fake(RuntimeError):
     pass
+CLEAN_CHECK = 'Это 8 кадров готового ролика для русского Instagram.\nНаши надписи: русские субтитры белыми заглавными буквами с тёмной обводкой (в них бывают латинские названия),\nник @pro_robotoff сверху, мелкая серая подпись «видео: {channel}» слева.\nНайди любой другой текст, наложенный поверх видео: иностранные субтитры; их куски или отдельные буквы,\nвыглядывающие из-под наших слов, слева, справа, сверху или снизу от них; вторую строку чужих субтитров\nдругого цвета; чужие ники @...; водяные знаки; подписи вроде «имя//TikTok». Текст, физически напечатанный\nна роботах и предметах в сцене (логотип на корпусе, вывеска), не считается.\nОтвет JSON: {{"foreign": true или false, "frames": [номера кадров с 1], "what": "что именно видно"}}'
+
+def verify_clean(llm, out: Path, dur: float, channel: str, work: Path):
+    import base64
+    parts = []
+    for k in range(8):
+        f = work / f'clean{k}.jpg'
+        ff.ffmpeg(['-ss', f'{dur * (0.06 + 0.88 * k / 7):.2f}', '-i', out, '-frames:v', '1', '-vf', 'scale=720:-2', '-q:v', '3', f])
+        parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(f.read_bytes()).decode()}})
+    parts.append({'text': CLEAN_CHECK.format(channel=channel)})
+    try:
+        from ..llm import parse_json
+        res = parse_json(llm._gemini(parts, json_mode=True, temperature=0.1))
+        if isinstance(res, list):
+            res = (res or [{}])[0]
+    except Exception as e:
+        log(f'проверка чужих надписей не прошла: {str(e)[:120]}')
+        return
+    log(f'чужие надписи в готовом ролике: {res}')
+    if res.get('foreign'):
+        raise Fake(f"в готовом ролике видны чужие надписи: {str(res.get('what', ''))[:160]}")
 
 def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     import base64
@@ -68,10 +89,16 @@ def handle_event(wm, info, dur, vert) -> dict:
             fh = 1180 * info['h'] / info['w']
             y, x = ((ff.H - fh) / 2 + cy * fh, (ff.W - 1180) / 2 + cx * 1180)
             need, fs = (wid * 1180 + 24, hgt * fh * 1.55)
-        fs = int(min(90, max(34, fs)))
+        fs = int(min(90, max(34, fs * 1.1)))
         bord = max(6, fs // 6)
-        sx = min(220, max(100, int(100 * need / max(1.0, len(HANDLE) * 0.55 * fs + 2 * bord))))
-        half = len(HANDLE) * 0.55 * fs * sx / 200 + bord
+        need += 40
+        try:
+            from PIL import ImageFont
+            ours = ImageFont.truetype(str(ff.font('bold')), fs).getlength(HANDLE)
+        except Exception:
+            ours = len(HANDLE) * 0.6 * fs
+        sx = min(240, max(100, int(100 * need / max(1.0, ours + 2 * bord)) + 1))
+        half = ours * sx / 200 + bord
         x = min(ff.W - 20 - half, max(20 + half, x))
         log(f'ник чужого канала сверху закрыт нашим: y={int(y)}, кегль {fs}')
         tags = f'{{\\an5\\pos({int(x)},{int(y)})\\fs{fs}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
@@ -515,5 +542,6 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         af = '[1:a]anull[a]'
     out = work / 'reel.mp4'
     ff.ffmpeg([*inputs, '-filter_complex', f'{vf};{af}', '-map', '[v]', '-map', '[a]', '-t', f'{dur:.2f}', *ff.X264, *ff.AAC, '-movflags', '+faststart', '-map_metadata', '-1', out], timeout=1200)
+    verify_clean(llm, out, dur, video.get('channel', ''), work)
     tags = [t.strip('# ').lower() for t in pack.get('hashtags', []) if str(t).strip('# ')][:5]
     return {'media': [out], 'format': 'reel', 'caption': caption, 'hashtags': tags, 'credit': f"Видео: {video['channel']} ({('YouTube' if video.get('platform', 'youtube') == 'youtube' else 'Reddit')})", 'topic_key': str(pack.get('topic_key') or video['key'])[:60], 'meta': {'speech': speech, 'lang': lang, 'hook': hook, 'duration': round(dur, 1)}}
