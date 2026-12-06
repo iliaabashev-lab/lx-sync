@@ -388,7 +388,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv')
     vf += f';[fv]{ff.subtitles_filter(ass)}[v]'
     loud = 'loudnorm=I=-14:TP=-1.5:LRA=11'
-    tune = music.make(check.get('music'), check.get('bpm'), dur, work / 'music.wav')
+    tune = music.make(check.get('music'), check.get('bpm'), dur, work / 'music.wav') if speech or not info['audio'] else None
     mi = inputs.count('-i')
     if tune:
         inputs += ['-i', tune]
