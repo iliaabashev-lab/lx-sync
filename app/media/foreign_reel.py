@@ -33,12 +33,15 @@ class Fake(RuntimeError):
     pass
 CLEAN_CHECK = 'Это 8 кадров готового ролика для русского Instagram.\nНаши надписи: русские субтитры белыми заглавными буквами с тёмной обводкой (в них бывают латинские названия),\nник @pro_robotoff сверху, мелкая серая подпись «видео: {channel}» слева.\nНайди любой другой текст, наложенный поверх видео: иностранные субтитры; их куски или отдельные буквы,\nвыглядывающие из-под наших слов, слева, справа, сверху или снизу от них; вторую строку чужих субтитров\nдругого цвета; чужие ники @...; водяные знаки; подписи вроде «имя//TikTok». Текст, физически напечатанный\nна роботах и предметах в сцене (логотип на корпусе, вывеска), не считается.\nОтвет JSON: {{"foreign": true или false, "frames": [номера кадров с 1], "what": "что именно видно"}}'
 
-def verify_clean(llm, out: Path, dur: float, channel: str, work: Path):
+def verify_clean(llm, out: Path, dur: float, channel: str, work: Path, times: list=()):
     import base64
     parts = []
-    for k in range(8):
+    times = sorted(times)
+    pick = [times[int(i * len(times) / 6)] for i in range(min(6, len(times)))]
+    pick += [dur * (0.06 + 0.88 * k / 7) for k in range(8 - len(pick))]
+    for k, t in enumerate(sorted(pick)):
         f = work / f'clean{k}.jpg'
-        ff.ffmpeg(['-ss', f'{dur * (0.06 + 0.88 * k / 7):.2f}', '-i', out, '-frames:v', '1', '-vf', 'scale=720:-2', '-q:v', '3', f])
+        ff.ffmpeg(['-ss', f'{min(t, dur - 0.1):.2f}', '-i', out, '-frames:v', '1', '-vf', 'scale=720:-2', '-q:v', '3', f])
         parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(f.read_bytes()).decode()}})
     parts.append({'text': CLEAN_CHECK.format(channel=channel)})
     try:
@@ -70,7 +73,7 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     log(f'подлинность: {res}')
     if isinstance(res, list):
         res = (res or [{}])[0]
-    if video.get('owner_pick'):
+    if video.get('owner_pick') or video.get('official'):
         return res
     if not res.get('real') or float(res.get('confidence', 0)) < 0.6:
         raise Fake(f"похоже на подделку: {res.get('reason', '')}")
@@ -127,10 +130,25 @@ def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
         if not new:
             inter, union = ((sig & prev[1]).sum(), (sig | prev[1]).sum())
             new = union > 0 and inter / union < 0.45
+        cols = np.nonzero(mask.sum(axis=0) >= 2)[0]
+        full = 0.0
+        if len(cols):
+            W, gap = (mask.shape[1], max(4, int(0.08 * mask.shape[1])))
+            c0 = int(cols[np.argmin(np.abs(cols - W / 2))])
+            l = r = c0
+            for x in cols[cols > c0]:
+                if x - r > gap:
+                    break
+                r = x
+            for x in cols[cols < c0][::-1]:
+                if l - x > gap:
+                    break
+                l = x
+            full = min(1.0, (r - l + 6) / W)
         if new:
-            segs.append({'start': i / fps, 'end': (i + 1) / fps, 'frame': f, 'rows': (y0, y1)})
+            segs.append({'start': i / fps, 'end': (i + 1) / fps, 'frame': f, 'rows': (y0, y1), 'full_w': full})
         else:
-            segs[-1].update(end=(i + 1) / fps, frame=f, rows=(y0, y1))
+            segs[-1].update(end=(i + 1) / fps, frame=f, rows=(y0, y1), full_w=max(segs[-1]['full_w'], full))
         prev = (c, sig)
     segs = [s for s in segs if s['end'] - s['start'] >= 0.2]
     if not segs or len(segs) > 240:
@@ -170,8 +188,9 @@ def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
             continue
         if out and out[-1]['text'] == text and (s['start'] - out[-1]['end'] < 0.3):
             out[-1]['end'] = s['end']
+            out[-1]['full_w'] = max(out[-1]['full_w'], s['full_w'])
         else:
-            out.append({'start': s['start'], 'end': s['end'], 'style': 'Sub', 'text': text})
+            out.append({'start': s['start'], 'end': s['end'], 'style': 'Sub', 'text': text, 'full_w': s['full_w']})
     log(f'их подписи без речи прочитаны: кусков {len(segs)}, наших фраз {len(out)}: ' + ' | '.join((e['text'] for e in out[:8])))
     return out
 
@@ -394,7 +413,7 @@ def split_by_track(events: list, track: list, tol: float=0.025) -> list:
     widths = getattr(caption_track, 'widths', {})
     for e in out:
         ws = [w for t, w in widths.items() if e['start'] - 0.1 <= t <= e['end'] + 0.1]
-        e['theirs_w'] = sorted(ws)[int(len(ws) * 0.9)] if ws else 0.0
+        e['theirs_w'] = max(e.pop('full_w', 0.0), sorted(ws)[int(len(ws) * 0.9)] if ws else 0.0)
     return out
 
 def cover_style(subs, w, h, vertical) -> tuple:
@@ -487,6 +506,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     events = [{'start': 0, 'end': dur, 'style': 'Credit', 'text': f"видео: {video['channel']}"[:60]}, handle_event(wm, vinfo, dur, vert)]
     inputs = ['-i', src]
     voice_wav = None
+    qa_times = []
 
     def place(subs):
         track, cap_h = (pre_track, pre_h)
@@ -516,6 +536,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
             e['tags'] = f'{{\\an5\\pos(540,{y})\\fs{k}\\fscx{sx}\\bord{bord}\\blur2\\q2}}'
             e.pop('center', None)
         log(f'вшитые подписи: наши идут за ними, кусков {len(pieces)}, высота букв {hh:.3f}')
+        qa_times.extend(((e['start'] + e['end']) / 2 for e in pieces))
         return pieces
     if speech:
         lines = _merge_segments(segs, dur)
@@ -624,6 +645,6 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         af = '[1:a]anull[a]'
     out = work / 'reel.mp4'
     ff.ffmpeg([*inputs, '-filter_complex', f'{vf};{af}', '-map', '[v]', '-map', '[a]', '-t', f'{dur:.2f}', *ff.X264, *ff.AAC, '-movflags', '+faststart', '-map_metadata', '-1', out], timeout=1200)
-    verify_clean(llm, out, dur, video.get('channel', ''), work)
+    verify_clean(llm, out, dur, video.get('channel', ''), work, qa_times)
     tags = [t.strip('# ').lower() for t in pack.get('hashtags', []) if str(t).strip('# ')][:5]
     return {'media': [out], 'format': 'reel', 'caption': caption, 'hashtags': tags, 'credit': f"Видео: {video['channel']} ({('YouTube' if video.get('platform', 'youtube') == 'youtube' else 'Reddit')})", 'topic_key': str(pack.get('topic_key') or video['key'])[:60], 'meta': {'speech': speech, 'lang': lang, 'hook': hook, 'duration': round(dur, 1)}}

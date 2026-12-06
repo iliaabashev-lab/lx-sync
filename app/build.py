@@ -413,7 +413,7 @@ class Builder:
         return queries
 
     def write_wanted(self):
-        keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely', 'kind', 'subs_likely')
+        keep = ('key', 'platform', 'url', 'title', 'description', 'channel', 'published', 'duration', 'views', 'likes', 'comments', 'score', 'speech_likely', 'kind', 'subs_likely', 'official')
         data = {'at': utcnow().isoformat(), 'videos': [{k: v.get(k) for k in keep} for v in self.wanted]}
         Path(self.state.root).mkdir(parents=True, exist_ok=True)
         (Path(self.state.root) / 'c.bin').write_bytes(seal(json.dumps(data, ensure_ascii=False).encode()))
