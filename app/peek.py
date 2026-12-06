@@ -20,7 +20,7 @@ def main():
     download(url, reel, max_mb=300)
     d = max(1.0, ff.probe(reel)['duration'])
     jpg = out / f'preview_{int(time.time())}_{pid[-6:]}.jpg'
-    ff.ffmpeg(['-i', reel, '-vf', f'fps={12 / d:.5f},scale=300:-2,tile=6x2', '-frames:v', '1', jpg])
+    ff.ffmpeg(['-i', reel, '-vf', f'fps={30 / d:.5f},scale=216:-2,tile=10x3', '-frames:v', '1', jpg])
     gh = GitHub(os.getenv('GITHUB_REPOSITORY'), os.getenv('GITHUB_TOKEN'))
     gh.upload_asset(gh.queue_release('v0'), jpg, jpg.name)
     log(f'превью: {jpg.name}, {ff.probe(reel)}')
