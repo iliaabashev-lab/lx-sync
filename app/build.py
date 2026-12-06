@@ -368,7 +368,7 @@ class Builder:
             for v in trend_videos:
                 v['trend'] = True
         pool = {}
-        for v in videos.youtube(self.state) + videos.reddit(self.state) + trend_videos:
+        for v in videos.youtube(self.state) + videos.youtube_official(self.state) + videos.reddit(self.state) + trend_videos:
             if v['key'] in pool and pool[v['key']].get('trend'):
                 continue
             pool[v['key']] = v
@@ -381,7 +381,7 @@ class Builder:
         log(f'роликов после отбора: {len(cands)}')
         yt_blocked = not os.getenv('YT_COOKIES_FILE')
         if yt_blocked:
-            self.wanted = [v for v in cands if v['platform'] == 'youtube'][:12]
+            self.wanted = [v for v in cands if v['platform'] == 'youtube'][:30]
         cands = [v for v in cands if not (yt_blocked and v['platform'] == 'youtube')]
         attempts = 0
         for v in cands:

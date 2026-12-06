@@ -15,7 +15,7 @@ def _iso_duration(s: str) -> int:
     d, h, mi, se = (int(x or 0) for x in m.groups())
     return d * 86400 + h * 3600 + mi * 60 + se
 
-def youtube(state, queries=None, max_age_h=None, limit_per_query=25) -> list:
+def youtube(state, queries=None, max_age_h=None, limit_per_query=25, channels=None) -> list:
     key = os.getenv('YOUTUBE_API_KEY')
     if not key:
         log('YOUTUBE_API_KEY не задан: YouTube пропущен')
@@ -23,8 +23,10 @@ def youtube(state, queries=None, max_age_h=None, limit_per_query=25) -> list:
     max_age_h = max_age_h or config.VIDEO_MEGA_MAX_AGE_H
     after = (utcnow() - dt.timedelta(hours=max_age_h)).strftime('%Y-%m-%dT%H:%M:%SZ')
     ids = []
-    for q in queries or config.YOUTUBE_QUERIES:
-        r = get(f'{YT}/search', params={'part': 'id', 'q': q, 'type': 'video', 'order': 'viewCount', 'publishedAfter': after, 'videoDuration': 'short', 'maxResults': limit_per_query, 'key': key})
+    searches = [{'q': q} for q in queries or config.YOUTUBE_QUERIES] if channels is None else [{'channelId': c, 'order': 'date'} for c in channels]
+    for extra in searches:
+        q = extra.get('q') or extra.get('channelId')
+        r = get(f'{YT}/search', params={'part': 'id', 'type': 'video', 'order': 'viewCount', 'publishedAfter': after, 'videoDuration': 'short', 'maxResults': limit_per_query, 'key': key, **extra})
         if r.status_code != 200:
             log(f'YouTube поиск «{q}»: {r.status_code} {r.text[:150]}')
             if 'quota' in r.text.lower():
@@ -42,6 +44,25 @@ def youtube(state, queries=None, max_age_h=None, limit_per_query=25) -> list:
             sn, stt = (v['snippet'], v.get('statistics', {}))
             out.append({'key': f"yt:{v['id']}", 'platform': 'youtube', 'url': f"https://www.youtube.com/watch?v={v['id']}", 'title': sn.get('title', ''), 'description': sn.get('description', '')[:500], 'channel': sn.get('channelTitle', ''), 'published': sn.get('publishedAt'), 'duration': _iso_duration(v.get('contentDetails', {}).get('duration')), 'views': int(stt.get('viewCount', 0)), 'likes': int(stt.get('likeCount', 0)), 'comments': int(stt.get('commentCount', 0))})
     log(f'YouTube: {len(out)} роликов')
+    return out
+
+def youtube_official(state) -> list:
+    key = os.getenv('YOUTUBE_API_KEY')
+    if not key:
+        return []
+    known = state.farm.setdefault('yt_channels', {})
+    for name in config.OFFICIAL_CHANNELS:
+        if name in known:
+            continue
+        r = get(f'{YT}/search', params={'part': 'snippet', 'q': name, 'type': 'channel', 'maxResults': 1, 'key': key})
+        items = r.json().get('items', []) if r.status_code == 200 else []
+        title = (items[0]['snippet'].get('channelTitle', '') if items else '').lower()
+        known[name] = items[0]['snippet']['channelId'] if items and name.split()[0].lower() in title else ''
+    ids = [c for c in known.values() if c]
+    log(f'официальные каналы YouTube: {len(ids)}')
+    out = youtube(state, max_age_h=30 * 24, limit_per_query=5, channels=ids) if ids else []
+    for v in out:
+        v['official'] = True
     return out
 
 def reddit(state) -> list:
@@ -86,14 +107,15 @@ def rank(videos: list) -> list:
             continue
         age = max(1.0, hours_since(parse_iso(v['published'])))
         mega = v['views'] >= config.VIDEO_MEGA_MIN_VIEWS or v.get('trend')
-        if age > config.VIDEO_MAX_AGE_H and (not (mega and age <= config.VIDEO_MEGA_MAX_AGE_H)):
+        fresh_official = v.get('official') and age <= 30 * 24
+        if age > config.VIDEO_MAX_AGE_H and (not (mega and age <= config.VIDEO_MEGA_MAX_AGE_H)) and (not fresh_official):
             continue
         velocity = v['views'] / age
         engagement = (v['likes'] + 3 * v['comments']) / max(1, v['views'])
         official = any((b in v['channel'].lower() for b in config.OFFICIAL_SOURCES))
         freshness = 1.0 if age <= 24 else 0.8 if age <= 72 else 0.5
         v['age_h'] = round(age, 1)
-        v['score'] = round(math.log10(velocity + 10) * (1 + min(engagement, 0.15) * 4) * freshness * (1.25 if official else 1.0) * (1.6 if config.HUMANOID_RE.search(about) else 1.0), 3)
+        v['score'] = round(math.log10(velocity + 10) * (1 + min(engagement, 0.15) * 4) * freshness * (1.25 if official else 1.0) * (1.6 if config.HUMANOID_RE.search(about) else 1.0) * (2.0 if v.get('official') else 1.0), 3)
         keep.append(v)
     return sorted(keep, key=lambda v: -v['score'])
 
