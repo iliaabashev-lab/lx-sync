@@ -181,11 +181,18 @@ def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
     except Exception as e:
         log(f'чтение их подписей не удалось: {str(e)[:120]}')
         return []
-    out = []
+    out, lead, last_end = ([], None, -1.0)
     for j, s in enumerate(segs):
         text = ru.get(j, '')
+        if s['start'] - last_end >= 0.3:
+            lead = None
+        last_end = s['end']
         if not text:
+            lead = s['start'] if lead is None else lead
             continue
+        if lead is not None and (not (out and out[-1]['text'] == text)):
+            s = {**s, 'start': lead}
+        lead = None
         if out and out[-1]['text'] == text and (s['start'] - out[-1]['end'] < 0.3):
             out[-1]['end'] = s['end']
             out[-1]['full_w'] = max(out[-1]['full_w'], s['full_w'])
