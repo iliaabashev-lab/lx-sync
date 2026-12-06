@@ -436,6 +436,7 @@ class Builder:
             folder = self.work / f"raw_{a['name'][:-4]}"
             folder.mkdir(parents=True, exist_ok=True)
             z = folder / 'raw.zip'
+            down = False
             try:
                 self.gh.download_asset(a, z)
                 z.write_bytes(unseal(z.read_bytes()))
@@ -450,8 +451,13 @@ class Builder:
             except Exception as e:
                 self.errors.append(f"сырьё {a['name']}: {str(e)[:200]}")
                 log(traceback.format_exc()[-1500:])
+                down = 'недоступн' in str(e) or '429' in str(e) or '503' in str(e)
             finally:
-                self.gh.delete_asset(a['id'])
+                if not down:
+                    self.gh.delete_asset(a['id'])
+            if down:
+                log('Gemini недоступен: ролик остался в запасе, сборка Reels отложена')
+                return
 
     def preview(self, built, key):
         try:
