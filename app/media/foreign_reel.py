@@ -57,6 +57,7 @@ def verify_clean(llm, out: Path, dur: float, channel: str, work: Path, times: li
         raise Fake(f"в готовом ролике видны чужие надписи: {str(res.get('what', ''))[:160]}")
 
 def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
+    robot_rule = ' Обязательно: на кадрах хорошо виден настоящий робот (гуманоид, робот-собака или робот-курьер). Если робота на кадрах нет (только руки, люди, графики, датчики, перчатки) — real=false.'
     import base64
     parts = []
     for k, t in enumerate((0.2, 0.5, 0.8)):
@@ -64,7 +65,7 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
         ff.ffmpeg(['-ss', f'{dur * t:.2f}', '-i', src, '-frames:v', '1', '-vf', 'scale=512:-2', '-q:v', '4', f])
         parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(f.read_bytes()).decode()}})
     mode = FUN_MODE if video.get('kind') == 'fun' else ''
-    parts.append({'text': REAL_CHECK.format(channel=video.get('channel', ''), title=video.get('title', ''), mode=mode)})
+    parts.append({'text': REAL_CHECK.format(channel=video.get('channel', ''), title=video.get('title', ''), mode=mode) + robot_rule})
     try:
         from ..llm import parse_json
         res = parse_json(llm._gemini(parts, json_mode=True, temperature=0.1))
@@ -73,6 +74,8 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     log(f'подлинность: {res}')
     if isinstance(res, list):
         res = (res or [{}])[0]
+    if 'робота на кадрах нет' in str(res.get('reason', '')).lower() or res.get('robot') is False:
+        raise Fake(f"в кадре нет робота: {res.get('reason', '')}")
     if video.get('owner_pick') or video.get('official'):
         return res
     if not res.get('real') or float(res.get('confidence', 0)) < 0.6:
