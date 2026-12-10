@@ -443,6 +443,9 @@ class Builder:
                 with zipfile.ZipFile(z) as f:
                     f.extractall(folder)
                 video = json.loads((folder / 'meta.json').read_text('utf-8'))
+                if self.state.is_seen(video['key']):
+                    log(f"повтор, пропускаю: {video.get('title', '')[:60]}")
+                    continue
                 self.state.mark(video['key'])
                 built = foreign_reel.build(self.llm, video, folder / 'work', src=folder / 'video.mp4')
                 if self.ship('reel', built, [video['key']], video['title'], video.get('score', 1)):
