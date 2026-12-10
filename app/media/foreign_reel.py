@@ -206,6 +206,17 @@ def read_captions(llm, work: Path, track: list, hh: float, fps: int=8) -> list:
     log(f'их подписи без речи прочитаны: кусков {len(segs)}, наших фраз {len(out)}: ' + ' | '.join((e['text'] for e in out[:8])))
     return out
 
+def lufs_gain(path, target: float, dur: float=None) -> str:
+    import subprocess
+    args = [ff.FF, '-hide_banner', '-nostats', '-i', str(path)] + (['-t', f'{dur:.2f}'] if dur else []) + ['-vn', '-af', 'ebur128', '-f', 'null', '-']
+    try:
+        err = subprocess.run(args, capture_output=True, text=True, timeout=300).stderr
+        cur = float(re.findall('I:\\s+(-?[\\d.]+) LUFS', err)[-1])
+    except Exception as e:
+        log(f'замер громкости не удался: {str(e)[:100]}')
+        return 'volume=0dB'
+    return 'volume=0dB' if cur < -70 else f'volume={max(-30.0, min(15.0, target - cur)):.1f}dB'
+
 def keep_rows(subs) -> tuple:
     try:
         top, bottom = sorted((min(1.0, max(0.0, float(x))) for x in subs[:2]))
@@ -656,19 +667,21 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     else:
         vf = ff.frame_filter(info['w'], info['h'], '0:v', 'fv')
     vf += f';[fv]{ff.subtitles_filter(ass)}[v]'
-    loud = 'loudnorm=I=-14:TP=-1.5:LRA=11'
+    lim = 'alimiter=limit=0.9:level=false'
     tune = music.make(check.get('music'), check.get('bpm'), dur, work / 'music.wav') if speech or not info['audio'] else None
     mi = inputs.count('-i')
     if tune:
         inputs += ['-i', tune]
         fade = f'afade=t=in:d=1,afade=t=out:st={max(0.0, dur - 2):.2f}:d=2'
     if speech:
-        vloud = loud + ',agate=threshold=0.02:ratio=20:attack=3:release=180:range=0.002'
-        af = f'[1:a]{vloud}[vo];[{mi}:a]loudnorm=I=-29:TP=-8,{fade}[mu];[vo][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[1:a]{vloud}[a]'
+        vloud = lufs_gain(voice_wav, -14) + ',agate=threshold=0.02:ratio=20:attack=3:release=180:range=0.002'
+        if not tune:
+            vloud += ',' + lim
+        af = f'[1:a]{vloud}[vo];[{mi}:a]{lufs_gain(tune, -29)},{fade}[mu];[vo][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[1:a]{vloud}[a]'
     elif info['audio']:
-        af = f'[0:a]aresample=48000,loudnorm=I=-16:TP=-2[or];[{mi}:a]loudnorm=I=-24:TP=-6,{fade}[mu];[or][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[0:a]aresample=48000,{loud}[a]'
+        af = f'[0:a]aresample=48000,{lufs_gain(src, -16, dur)}[or];[{mi}:a]{lufs_gain(tune, -24)},{fade}[mu];[or][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[0:a]aresample=48000,{lufs_gain(src, -14, dur)},{lim}[a]'
     elif tune:
-        af = f'[{mi}:a]loudnorm=I=-16:TP=-2,{fade}[a]'
+        af = f'[{mi}:a]{lufs_gain(tune, -16)},{fade},{lim}[a]'
     else:
         inputs += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
         af = '[1:a]anull[a]'
