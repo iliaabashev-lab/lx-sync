@@ -74,7 +74,8 @@ def verify_real(llm, video: dict, src: Path, dur: float, work: Path):
     log(f'подлинность: {res}')
     if isinstance(res, list):
         res = (res or [{}])[0]
-    if 'робота на кадрах нет' in str(res.get('reason', '')).lower() or res.get('robot') is False:
+    why = str(res.get('reason', '')).lower()
+    if not res.get('real') and 'робот' in why and ('нет' in why or 'отсутств' in why):
         raise Fake(f"в кадре нет робота: {res.get('reason', '')}")
     if video.get('owner_pick') or video.get('official'):
         return res
