@@ -613,7 +613,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
             for k, p in enumerate(placed):
                 args += ['-i', p['file']]
                 ms = int(p['start'] * 1000)
-                chains.append(f"[{k}:a]aresample=48000,atempo={p['tempo']:.3f},adelay={ms}|{ms}[p{k}]")
+                fo = max(0.0, p['len'] - 0.03)
+                chains.append(f"[{k}:a]aresample=48000,atempo={p['tempo']:.3f},afade=t=in:d=0.02,afade=t=out:st={fo:.3f}:d=0.03,adelay={ms}|{ms}[p{k}]")
             mix = ''.join((f'[p{k}]' for k in range(len(placed))))
             end = placed[-1]['start'] + placed[-1]['len'] + 0.8
             if end < dur:
@@ -674,7 +675,7 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
         inputs += ['-i', tune]
         fade = f'afade=t=in:d=1,afade=t=out:st={max(0.0, dur - 2):.2f}:d=2'
     if speech:
-        vloud = lufs_gain(voice_wav, -14) + ',agate=threshold=0.02:ratio=20:attack=3:release=180:range=0.002'
+        vloud = lufs_gain(voice_wav, -14) + ',agate=threshold=0.02:ratio=20:attack=25:release=250:range=0.002'
         if not tune:
             vloud += ',' + lim
         af = f'[1:a]{vloud}[vo];[{mi}:a]{lufs_gain(tune, -29)},{fade}[mu];[vo][mu]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]' if tune else f'[1:a]{vloud}[a]'
@@ -685,6 +686,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     else:
         inputs += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
         af = '[1:a]anull[a]'
+    assert af.endswith('[a]')
+    af = af[:-3] + '[a0];[a0]adeclick=w=55:o=75[a]'
     out = work / 'reel.mp4'
     ff.ffmpeg([*inputs, '-filter_complex', f'{vf};{af}', '-map', '[v]', '-map', '[a]', '-t', f'{dur:.2f}', *ff.X264, *ff.AAC, '-movflags', '+faststart', '-map_metadata', '-1', out], timeout=1200)
     verify_clean(llm, out, dur, video.get('channel', ''), work, qa_times)
