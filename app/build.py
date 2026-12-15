@@ -457,7 +457,10 @@ class Builder:
                 down = 'недоступн' in str(e) or '429' in str(e) or '503' in str(e)
             finally:
                 if not down:
-                    self.gh.delete_asset(a['id'])
+                    try:
+                        self.gh.delete_asset(a['id'])
+                    except Exception as e:
+                        log(f"не удалил сырьё {a['name']}: {str(e)[:120]}")
             if down:
                 log('Gemini недоступен: ролик остался в запасе, сборка Reels отложена')
                 return
