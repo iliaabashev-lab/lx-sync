@@ -443,7 +443,7 @@ class Builder:
                 with zipfile.ZipFile(z) as f:
                     f.extractall(folder)
                 video = json.loads((folder / 'meta.json').read_text('utf-8'))
-                if self.state.is_seen(video['key']):
+                if self.state.is_seen(video['key']) and (not video.get('redo')):
                     log(f"повтор, пропускаю: {video.get('title', '')[:60]}")
                     continue
                 self.state.mark(video['key'])
