@@ -20,16 +20,8 @@ def main():
     download(url, reel, max_mb=300)
     d = max(1.0, ff.probe(reel)['duration'])
     try:
-        import subprocess
-        import numpy as np
-        raw = subprocess.run([ff.FF, '-v', 'error', '-i', str(reel), '-ac', '1', '-ar', '48000', '-f', 's16le', '-'], capture_output=True, timeout=300).stdout
-        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768
-        k = len(x) // 480
-        db = 20 * np.log10(np.sqrt((x[:k * 480].reshape(k, 480) ** 2).mean(1)) + 1e-09)
-        hp = np.diff(x, prepend=0)[:k * 480].reshape(k, 480)
-        hdb = 20 * np.log10(np.sqrt((hp ** 2).mean(1)) + 1e-09)
-        hits = [i / 100 for i in range(5, k - 5) if db[i] - np.median(np.r_[db[i - 5:i - 1], db[i + 2:i + 6]]) > 12 and db[i] > -45 and (hdb[i] - db[i] > -9)]
-        log(f'всплески шума в звуке: {len(hits)} {hits[:12]}')
+        from .media.foreign_reel import audio_bursts
+        log(f'щелчки в звуке: {audio_bursts(reel)}')
     except Exception as e:
         log(f'замер звука не удался: {str(e)[:120]}')
     jpg = out / f'preview_{int(time.time())}_{pid[-6:]}.jpg'

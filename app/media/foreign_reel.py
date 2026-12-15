@@ -33,6 +33,15 @@ class Fake(RuntimeError):
     pass
 CLEAN_CHECK = 'Это 8 кадров готового ролика для русского Instagram.\nНаши надписи: русские субтитры белыми заглавными буквами с тёмной обводкой (в них бывают латинские названия),\nник @pro_robotoff сверху, мелкая серая подпись «видео: {channel}» слева, крупный заголовок на русском\nв первые секунды (любого цвета, на плашке или без). Русский текст вообще весь наш.\nНайди любой другой текст, наложенный поверх видео: иностранные субтитры; их куски или отдельные буквы,\nвыглядывающие из-под наших слов, слева, справа, сверху или снизу от них; вторую строку чужих субтитров\nдругого цвета; чужие ники @...; водяные знаки; подписи вроде «имя//TikTok». Текст, физически напечатанный\nна роботах и предметах в сцене (логотип на корпусе, вывеска), не считается.\nОтвет JSON: {{"foreign": true или false, "frames": [номера кадров с 1], "what": "что именно видно"}}'
 
+def audio_bursts(path: Path) -> list:
+    import subprocess
+    import numpy as np
+    raw = subprocess.run([ff.FF, '-v', 'error', '-i', str(path), '-ac', '1', '-ar', '48000', '-f', 's16le', '-'], capture_output=True, timeout=300).stdout
+    x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768
+    k = len(x) // 480
+    d = 20 * np.log10(np.sqrt((x[:k * 480].reshape(k, 480) ** 2).mean(1)) + 1e-09)
+    return [round(i / 100, 2) for i in range(1, k - 6) if d[i] - d[i - 1] > 15 and d[i] > -20 and any((d[j - 1] - d[j] > 12 for j in range(i + 1, i + 6)))]
+
 def verify_clean(llm, out: Path, dur: float, channel: str, work: Path, times: list=()):
     import base64
     parts = []
@@ -691,6 +700,14 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
     af = af[:-3] + '[a0];[a0]adeclick=w=55:o=75[a]'
     out = work / 'reel.mp4'
     ff.ffmpeg([*inputs, '-filter_complex', f'{vf};{af}', '-map', '[v]', '-map', '[a]', '-t', f'{dur:.2f}', *ff.X264, *ff.AAC, '-movflags', '+faststart', '-map_metadata', '-1', out], timeout=1200)
+    try:
+        clicks = audio_bursts(out)
+    except Exception as e:
+        clicks = []
+        log(f'проверка щелчков не удалась: {str(e)[:120]}')
+    log(f'щелчки в звуке: {len(clicks)} {clicks[:10]}')
+    if speech and clicks:
+        raise Fake(f'в звуке щелчки на {clicks[:5]} с')
     verify_clean(llm, out, dur, video.get('channel', ''), work, qa_times)
     tags = [t.strip('# ').lower() for t in pack.get('hashtags', []) if str(t).strip('# ')][:5]
     return {'media': [out], 'format': 'reel', 'caption': caption, 'hashtags': tags, 'credit': f"Видео: {video['channel']} ({('YouTube' if video.get('platform', 'youtube') == 'youtube' else 'Reddit')})", 'topic_key': str(pack.get('topic_key') or video['key'])[:60], 'meta': {'speech': speech, 'lang': lang, 'hook': hook, 'duration': round(dur, 1)}}
