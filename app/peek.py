@@ -36,6 +36,16 @@ def main():
     ff.ffmpeg(['-i', reel, '-vf', f'fps={30 / d:.5f},scale=216:-2,tile=10x3', '-frames:v', '1', jpg])
     gh = GitHub(os.getenv('GITHUB_REPOSITORY'), os.getenv('GITHUB_TOKEN'))
     gh.upload_asset(gh.queue_release('v0'), jpg, jpg.name)
+    try:
+        from .seal import seal
+        wav = out / 'peek.wav'
+        import subprocess
+        subprocess.run([ff.FF, '-v', 'error', '-y', '-i', str(reel), '-ac', '1', '-ar', '48000', str(wav)], timeout=300)
+        sw = out / f'audio_{pid[-6:]}.bin'
+        sw.write_bytes(seal(wav.read_bytes()))
+        gh.upload_asset(gh.queue_release('v0'), sw, sw.name)
+    except Exception as e:
+        log(f'звук не выложен: {str(e)[:120]}')
     log(f'превью: {jpg.name}, {ff.probe(reel)}')
 if __name__ == '__main__':
     main()
