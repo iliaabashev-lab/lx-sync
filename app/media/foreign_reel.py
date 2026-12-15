@@ -614,8 +614,8 @@ def build(llm, video: dict, work: Path, src: Path=None) -> dict:
             for k, p in enumerate(placed):
                 args += ['-i', p['file']]
                 ms = int(p['start'] * 1000)
-                fo = max(0.0, p['len'] - 0.03)
-                chains.append(f"[{k}:a]aresample=48000,atempo={p['tempo']:.3f},afade=t=in:d=0.02,afade=t=out:st={fo:.3f}:d=0.03,adelay={ms}|{ms}[p{k}]")
+                fo = max(0.0, p['len'] - 0.06 - 0.03)
+                chains.append(f"[{k}:a]atrim=start=0.06,asetpts=PTS-STARTPTS,aresample=48000,atempo={p['tempo']:.3f},afade=t=in:d=0.03,afade=t=out:st={fo:.3f}:d=0.03,adelay={ms}|{ms}[p{k}]")
             mix = ''.join((f'[p{k}]' for k in range(len(placed))))
             end = placed[-1]['start'] + placed[-1]['len'] + 0.8
             if end < dur:
